@@ -15,7 +15,7 @@ use spacetimestamp::ephemeris::{
 use spacetimestamp::identity::PrescribedId;
 use spacetimestamp::schemas::entity::EntityBuilder;
 use spacetimestamp::topology::TransformTree;
-use spacetimestamp::transforms::transform_batch;
+use spacetimestamp::transforms::{ResolvedFrame, transform_batch};
 use spacetimestamp::validation::validate_spacetimestamp_batch;
 use spacetimestamp::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
 
@@ -147,15 +147,17 @@ fn build_validate_derive_topology_and_transform_without_a_ledger() {
 
     // 4. Compose per-hop poses into an isometry for each entity frame. This is the caller's
     //    job. The tree supplies structure only, never a pose value.
-    let resolve = |frame: PrescribedId, at: Epoch| -> Option<(PrescribedId, Isometry3<f64>)> {
-        let chain = tree.ancestry_at(frame, at - j2000_tai()).ok()?;
-        let (root, hops) = chain.split_last()?;
+    let resolve = |frame: PrescribedId, at: Epoch| -> Result<ResolvedFrame, String> {
+        let chain = tree.ancestry_at(frame, at - j2000_tai())?;
+        let (root, hops) = chain.split_last().ok_or("empty chain")?;
         // Walk inward from the root so each hop composes onto its parent's accumulated pose.
         let mut acc = Isometry3::identity();
         for node in hops.iter().rev() {
-            acc *= poses.get(node)?;
+            acc *= poses
+                .get(node)
+                .ok_or_else(|| format!("no pose for {node}"))?;
         }
-        Some((*root, acc))
+        Ok(ResolvedFrame::new(*root, acc, EstimateType::MEASURED))
     };
 
     // 5. Transform every row into the Earth frame in one pass. An empty almanac suffices
@@ -168,7 +170,7 @@ fn build_validate_derive_topology_and_transform_without_a_ledger() {
     //       to transform into another reference frame.
     let result = transform_batch(
         &batch,
-        "Earth",
+        earth(),
         &Almanac::default(),
         LengthUnit::km,
         Some(&resolve),
