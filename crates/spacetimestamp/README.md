@@ -144,9 +144,10 @@ registry is fully functional.
 ### ITRF93
 
 `ITRF93` uses frame pair `(399, 3000)`, distinct from `Earth` / `IAU_EARTH` `(399, 399)`.
-Same-frame operations need no kernels. Rotations require an Earth `.bpc` covering
-the observation epoch; conversion to/from `IAU_EARTH` also needs planetary
-constants (`pck11.pca`). Missing coverage returns an error.
+Same-frame operations need no kernels. Use an Earth `.bpc` covering the observation
+epoch for ITRF93 rotations and planetary constants (`pck11.pca`) for conversions
+involving `IAU_EARTH`. ANISE resolves orientation data at each row's epoch and
+returns an error if rotation fails.
 
 ## Topology
 

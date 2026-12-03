@@ -46,7 +46,8 @@
 //! Isometries returned by the resolver are always in kilometres, regardless of the row's
 //! `units_pos` field. Row coordinates are converted to km before the isometry is applied.
 
-use anise::constants::orientations::{ITRF93, J2000};
+// import anise J2000 orientation
+use anise::constants::orientations::J2000;
 use anise::prelude::*;
 use arrow::array::{Array, Int16Builder, StructArray, UInt8Builder, UInt64Builder};
 use arrow::record_batch::RecordBatch;
@@ -96,38 +97,6 @@ fn root_display(id: PrescribedId) -> String {
         .unwrap_or_else(|| id.to_hyphenated())
 }
 
-/// ITRF93 rotation needs an Earth BPC segment covering the actual observation epoch.
-/// A kernel's aggregate date range can span gaps, so query individual segments first.
-/// Identity rotations need no orientation data, even outside any loaded coverage.
-///
-/// Check whether the required orientation data is available.
-fn check_itrf93_coverage(
-    almanac: &Almanac,
-    from: Frame,
-    to: Frame,
-    epoch: Epoch,
-) -> Result<(), String> {
-    if from.orientation_id == to.orientation_id
-        || (from.orientation_id != ITRF93 && to.orientation_id != ITRF93)
-        || almanac.bpc_summary_at_epoch(ITRF93, epoch).is_ok()
-    {
-        return Ok(());
-    }
-
-    match almanac.bpc_domain(ITRF93) {
-        Ok((start, end)) => Err(format!(
-            "no loaded ITRF93 BPC segment covers this epoch \
-             (loaded coverage spans {start} to {end}; gaps may exist); \
-             load an Earth binary PCK covering the observation epoch"
-        )),
-        Err(_) => Err(
-            "no Earth orientation BPC data for ITRF93 (3000) is loaded; \
-             load an Earth binary PCK covering the observation epoch"
-                .into(),
-        ),
-    }
-}
-
 /// Reprojects the `spacetimestamp` struct column of a batch into `target_frame_name`.
 ///
 /// A pure projection: the input is unmodified and only spacetimestamp struct column is
@@ -142,7 +111,7 @@ fn check_itrf93_coverage(
 ///   Its isometries are always km regardless of `units_pos`. A frame it declines to place
 ///   is treated as an astronomical root, whose `anise` frame is read straight from the id.
 ///
-/// ITRF93 rotations require loaded Earth binary-PCK data covering each row's epoch.
+/// ANISE resolves orientation data at each row's epoch and returns an error if rotation fails.
 /// Same-frame projections (including unit changes) do not require kernels. Translating
 /// between different origins additionally requires the corresponding SPK ephemerides.
 pub fn transform_batch(
@@ -256,13 +225,14 @@ pub fn transform_batch(
             }
         };
 
-        // Check whether the required orientation data is available.
-        check_itrf93_coverage(almanac, root_frame, target_frame, epoch).map_err(|e| {
-            let root = root_display(root_frame_id);
-            format!(
-                "ITRF93 rotation error at row {i}, epoch {epoch} ('{root}' → '{target_frame_name}'): {e}"
-            )
-        })?;
+        // Let ANISE perform the rotation using its available data.
+        // Call ANISE directly and keep the resulting rotation.
+        let dcm = almanac
+            .rotate(root_frame, target_frame, epoch)
+            .map_err(|e| {
+                let root = root_display(root_frame_id);
+                format!("Anise rotate error at row {i}, epoch {epoch} ('{root}' → '{target_frame_name}'): {e}")
+            })?;
 
         // almanac.translate(from, to, epoch) → radius_km is the position of `from`'s origin
         // relative to `to`'s origin, in J2000 axes whatever either frame's orientation (the
@@ -292,16 +262,6 @@ pub fn transform_batch(
                 .radius_km
         };
 
-        // Calculate the rotation from the root frame's coordinate axes into the
-        // target frame's coordinate axes at the requested epoch.
-        // The DCM satisfies: v_target = R_root_to_target * v_root.
-        let dcm = almanac
-            .rotate(root_frame, target_frame, epoch)
-            .map_err(|e| {
-                let root = root_display(root_frame_id);
-                format!("Anise rotate error at row {i}, epoch {epoch} ('{root}' → '{target_frame_name}'): {e}")
-            })?;
-
         // Convert the direction cosine matrix (DCM) into a rotation matrix and
         // quaternion for transforming positions and orientations, respectively.
         let rot_matrix: Rotation3<f64> = Rotation3::from_matrix_unchecked(dcm.rot_mat);
@@ -319,18 +279,6 @@ pub fn transform_batch(
             match j2000_cache.get(&epoch_key) {
                 Some(rot) => *rot,
                 None => {
-                    check_itrf93_coverage(
-                        almanac,
-                        target_frame.with_orient(J2000),
-                        target_frame,
-                        epoch,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "ITRF93 rotation error at row {i}, epoch {epoch} \
-                             ('J2000' → '{target_frame_name}'): {e}"
-                        )
-                    })?;
                     let dcm = almanac
                         .rotate(target_frame.with_orient(J2000), target_frame, epoch)
                         .map_err(|e| {
@@ -539,23 +487,31 @@ mod tests {
     }
 
     #[test]
-    fn test_itrf93_missing_data_and_unknown_target_are_distinct() {
+    fn test_rotation_missing_data_and_unknown_target_are_distinct() {
         let almanac = Almanac::default();
         let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
         let (c, n) = epoch_to_parts(epoch);
         let itrf93 = PrescribedId::astronomical_from_name("ITRF93").unwrap();
+        let gcrf = PrescribedId::astronomical_from_name("GCRF").unwrap();
         let receiver = entity("receiver");
         let resolver = fixed_resolver(vec![(receiver, itrf93, Isometry3::identity())]);
 
-        // Direct astronomical rows and a resolved entity both require Earth BPC data.
-        // Test the reverse direction as well: ITRF93 may be the target rather than root.
+        // Data requirements apply to both endpoints and to resolved entity roots,
+        // whether the missing orientation normally comes from BPC or planetary data.
         for (frame, target) in [
             (itrf93, "GCRF"),
             (receiver, "GCRF"),
+            (gcrf, "ITRF93"),
             (
-                PrescribedId::astronomical_from_name("GCRF").unwrap(),
-                "ITRF93",
+                PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                "GCRF",
             ),
+            (gcrf, "IAU_EARTH"),
+            (
+                PrescribedId::astronomical_from_name("IAU_MARS").unwrap(),
+                "GCRF",
+            ),
+            (gcrf, "IAU_MARS"),
         ] {
             let mut builder = SpaceTimestampBuilder::new(1);
             builder.append_spacetimestamp(
@@ -574,10 +530,7 @@ mod tests {
             let batch = make_sts_batch(&mut builder);
             let err = transform_batch(&batch, target, &almanac, LengthUnit::m, Some(&resolver))
                 .unwrap_err();
-            assert!(
-                err.contains("no Earth orientation BPC data for ITRF93 (3000) is loaded"),
-                "{err}"
-            );
+            assert!(err.contains("Anise rotate error"), "{err}");
             assert!(err.contains("row 0"), "{err}");
             assert!(err.contains(&epoch.to_string()), "{err}");
             assert!(err.contains("GCRF"), "{err}");

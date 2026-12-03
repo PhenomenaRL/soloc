@@ -245,19 +245,19 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
     }
 }
 
+// This test still tests ITRF93 even though production validation works generally now
 #[test]
 #[ignore = "requires local .pca and Earth .bpc files in SOLOC_KERNEL_PATHS"]
-fn missing_earth_orientation_data_identifies_the_required_kernel_and_row() {
+fn missing_earth_orientation_data_returns_an_error() {
     let almanac = local_almanac();
     let mut without_bpc = almanac.clone();
     without_bpc.bpc_data.clear();
     for (from, to) in FRAME_PAIRS {
         let input = batch(from, &[(epoch(2020), LengthUnit::m)]);
         let error = transform_batch(&input, to, &without_bpc, LengthUnit::m, None).unwrap_err();
-        assert!(
-            error.contains("no Earth orientation BPC data for ITRF93"),
-            "{error}"
-        );
+
+        // Missing ITRF93 orientation data must make the rotation fail.
+        assert!(error.contains("Anise rotate error"), "{error}");
         assert!(error.contains("row 0"), "{error}");
         assert!(error.contains(&epoch(2020).to_string()), "{error}");
     }
@@ -289,17 +289,14 @@ fn earth_bpc_coverage_is_checked_for_the_observation_row_in_both_directions() {
         start - Duration::from_seconds(1.0),
         end + Duration::from_seconds(1.0),
     ] {
-        // Use the same TAI representation as the input row when checking the diagnostic.
+        // Use the same TAI representation as the input row.
         let outside = outside.to_time_scale(TimeScaleCode::TAI.into());
         let (centuries, nanos) = epoch_to_parts(outside);
         let at = epoch_from_parts(centuries, nanos, TimeScaleCode::TAI.into());
         for (from, to) in FRAME_PAIRS {
             let input = batch(from, &[(epoch(2020), LengthUnit::m), (at, LengthUnit::m)]);
             let error = transform_batch(&input, to, &almanac, LengthUnit::m, None).unwrap_err();
-            assert!(
-                error.contains("no loaded ITRF93 BPC segment covers this epoch"),
-                "{error}"
-            );
+            assert!(error.contains("Anise rotate error"), "{error}");
             assert!(error.contains("row 1"), "{error}");
             assert!(error.contains(&at.to_string()), "{error}");
         }
