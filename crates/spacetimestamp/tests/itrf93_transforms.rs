@@ -99,11 +99,6 @@ fn batch(frame: &str, samples: &[(Epoch, LengthUnit)]) -> RecordBatch {
     builder.flush()
 }
 
-fn quaternion(components: [f64; 4]) -> UnitQuaternion<f64> {
-    let [w, x, y, z] = components;
-    UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z))
-}
-
 fn reference_frame(name: &str) -> Frame {
     // Use ANISE's constants independently of Soloc's frame-name lookup.
     match name {
@@ -123,6 +118,8 @@ fn itrf93_identity_and_unit_conversion_need_no_kernels() {
     );
     validate_spacetimestamp_batch(&input).unwrap();
     let original = StsColumns::try_new(&input).unwrap();
+    let [w, x, y, z] = QUATERNION;
+    let input_quaternion = UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
 
     for output_unit in [LengthUnit::m, LengthUnit::km] {
         let output = transform_batch(&input, "ITRF93", &almanac, output_unit, None).unwrap();
@@ -138,9 +135,9 @@ fn itrf93_identity_and_unit_conversion_need_no_kernels() {
                 actual.position_at(row),
                 POSITION_KM.map(|coordinate| output_unit.from_km(coordinate))
             );
-            assert!(
-                quaternion(actual.quaternion_at(row)).angle_to(&quaternion(QUATERNION)) < 1e-12
-            );
+            let [w, x, y, z] = actual.quaternion_at(row);
+            let actual_quaternion = UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
+            assert!(actual_quaternion.angle_to(&input_quaternion) < 1e-12);
             assert_eq!(actual.epoch_parts_at(row), original.epoch_parts_at(row));
             assert_eq!(actual.timescale_at(row).unwrap(), TimeScaleCode::TAI);
             assert_eq!(
@@ -163,6 +160,8 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
         (epoch(2025), LengthUnit::m),
         (epoch(2025), LengthUnit::km),
     ];
+    let [w, x, y, z] = QUATERNION;
+    let input_quaternion = UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
 
     for (from, to) in FRAME_PAIRS {
         let mut almanac = almanac.clone();
@@ -195,9 +194,12 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
 
                 let components = actual.quaternion_at(row);
                 assert!((components.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-12);
+                let [w, x, y, z] = components;
+                let actual_quaternion =
+                    UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
                 for axis in [Vector3::x(), Vector3::y(), Vector3::z()] {
-                    let expected_axis = rotation.rot_mat * (quaternion(QUATERNION) * axis);
-                    assert!((quaternion(components) * axis - expected_axis).norm() < 1e-12);
+                    let expected_axis = rotation.rot_mat * (input_quaternion * axis);
+                    assert!((actual_quaternion * axis - expected_axis).norm() < 1e-12);
                 }
                 assert_eq!(
                     actual.frame_at(row).unwrap(),
@@ -236,10 +238,10 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
                     (Vector3::from(recovered.position_at(row)) - Vector3::from(POSITION_KM)).norm()
                         < 1e-8
                 );
-                assert!(
-                    quaternion(recovered.quaternion_at(row)).angle_to(&quaternion(QUATERNION))
-                        < 1e-12
-                );
+                let [w, x, y, z] = recovered.quaternion_at(row);
+                let recovered_quaternion =
+                    UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
+                assert!(recovered_quaternion.angle_to(&input_quaternion) < 1e-12);
             }
         }
     }
