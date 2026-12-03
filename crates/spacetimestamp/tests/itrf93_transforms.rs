@@ -28,11 +28,12 @@ use spacetimestamp::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
 
 const POSITION_KM: [f64; 3] = [6378.137, 0.0, 0.0];
 const QUATERNION: [f64; 4] = [0.5, 0.5, 0.5, 0.5];
-const FRAME_PAIRS: [(&str, &str); 4] = [
-    ("ITRF93", "IAU_EARTH"),
-    ("IAU_EARTH", "ITRF93"),
-    ("ITRF93", "GCRF"),
-    ("GCRF", "ITRF93"),
+// Use ANISE's constants independently of Soloc's frame-name lookup.
+const FRAME_PAIRS: [(&str, &str, Frame, Frame); 4] = [
+    ("ITRF93", "IAU_EARTH", EARTH_ITRF93, IAU_EARTH_FRAME),
+    ("IAU_EARTH", "ITRF93", IAU_EARTH_FRAME, EARTH_ITRF93),
+    ("ITRF93", "GCRF", EARTH_ITRF93, EARTH_J2000),
+    ("GCRF", "ITRF93", EARTH_J2000, EARTH_ITRF93),
 ];
 
 fn local_almanac() -> Almanac {
@@ -99,16 +100,6 @@ fn batch(frame: &str, samples: &[(Epoch, LengthUnit)]) -> RecordBatch {
     builder.flush()
 }
 
-fn reference_frame(name: &str) -> Frame {
-    // Use ANISE's constants independently of Soloc's frame-name lookup.
-    match name {
-        "ITRF93" => EARTH_ITRF93,
-        "IAU_EARTH" => IAU_EARTH_FRAME,
-        "GCRF" => EARTH_J2000,
-        _ => panic!("unexpected test frame: {name}"),
-    }
-}
-
 #[test]
 fn itrf93_identity_and_unit_conversion_need_no_kernels() {
     let almanac = Almanac::default();
@@ -163,7 +154,7 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
     let [w, x, y, z] = QUATERNION;
     let input_quaternion = UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
 
-    for (from, to) in FRAME_PAIRS {
+    for (from, to, from_frame, to_frame) in FRAME_PAIRS {
         let mut almanac = almanac.clone();
         if from == "GCRF" || to == "GCRF" {
             // Earth-centred inertial transforms require the Earth BPC alone; neither
@@ -178,9 +169,7 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
             validate_spacetimestamp_batch(&output).unwrap();
             let actual = StsColumns::try_new(&output).unwrap();
             for (row, &(at, _)) in samples.iter().enumerate() {
-                let rotation = almanac
-                    .rotate(reference_frame(from), reference_frame(to), at)
-                    .unwrap();
+                let rotation = almanac.rotate(from_frame, to_frame, at).unwrap();
                 let expected = rotation.rot_mat * Vector3::from(POSITION_KM);
                 let position = Vector3::from(actual.position_at(row).map(|v| output_unit.to_km(v)));
                 assert!(
@@ -254,7 +243,7 @@ fn missing_earth_orientation_data_returns_an_error() {
     let almanac = local_almanac();
     let mut without_bpc = almanac.clone();
     without_bpc.bpc_data.clear();
-    for (from, to) in FRAME_PAIRS {
+    for (from, to, _, _) in FRAME_PAIRS {
         let input = batch(from, &[(epoch(2020), LengthUnit::m)]);
         let error = transform_batch(&input, to, &without_bpc, LengthUnit::m, None).unwrap_err();
 
@@ -295,7 +284,7 @@ fn earth_bpc_coverage_is_checked_for_the_observation_row_in_both_directions() {
         let outside = outside.to_time_scale(TimeScaleCode::TAI.into());
         let (centuries, nanos) = epoch_to_parts(outside);
         let at = epoch_from_parts(centuries, nanos, TimeScaleCode::TAI.into());
-        for (from, to) in FRAME_PAIRS {
+        for (from, to, _, _) in FRAME_PAIRS {
             let input = batch(from, &[(epoch(2020), LengthUnit::m), (at, LengthUnit::m)]);
             let error = transform_batch(&input, to, &almanac, LengthUnit::m, None).unwrap_err();
             assert!(error.contains("Anise rotate error"), "{error}");
