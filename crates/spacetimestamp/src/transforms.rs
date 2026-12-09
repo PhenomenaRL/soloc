@@ -46,6 +46,7 @@
 //! Isometries returned by the resolver are always in kilometres, regardless of the row's
 //! `units_pos` field. Row coordinates are converted to km before the isometry is applied.
 
+// import anise J2000 orientation
 use anise::constants::orientations::J2000;
 use anise::prelude::*;
 use arrow::array::{Array, Int16Builder, StructArray, UInt8Builder, UInt64Builder};
@@ -109,6 +110,10 @@ fn root_display(id: PrescribedId) -> String {
 ///   against the pose current at its own; answers are memoised per `(frame, epoch)`.
 ///   Its isometries are always km regardless of `units_pos`. A frame it declines to place
 ///   is treated as an astronomical root, whose `anise` frame is read straight from the id.
+///
+/// ANISE resolves orientation data at each row's epoch and returns an error if rotation fails.
+/// Same-frame projections (including unit changes) do not require kernels. Translating
+/// between different origins additionally requires the corresponding SPK ephemerides.
 pub fn transform_batch(
     batch: &RecordBatch,
     target_frame_name: &str,
@@ -116,13 +121,12 @@ pub fn transform_batch(
     target_unit: LengthUnit,
     resolve_dynamic_frame: Option<DynamicFrameResolver<'_>>,
 ) -> Result<RecordBatch, String> {
-    // Attempt to resolve the target frame in anise. We default to assuming J2000 orientation
-    // if the user simply passed a planetary center like "Mars".  Also handles "IAU_BODY" strings
-    // (e.g. "IAU_EARTH") by mapping to the corresponding anise body-fixed frame.
+    // Resolve from Soloc's catalog independently of loaded kernels. Bare body names such
+    // as Earth retain their IAU body-fixed orientation; ITRF93 is a separate frame.
     let target_frame =
         crate::ephemeris::resolve_astronomical_frame(target_frame_name).ok_or_else(|| {
             format!(
-                "Invalid target_frame_name '{}': not recognized by anise",
+                "Invalid target_frame_name '{}': not recognized by Soloc's astronomical frame catalog",
                 target_frame_name
             )
         })?;
@@ -221,24 +225,45 @@ pub fn transform_batch(
             }
         };
 
-        // almanac.translate(from, to, epoch) → radius_km is the position of `from`'s origin
-        // relative to `to`'s origin, in J2000 axes whatever either frame's orientation (the
-        // raw SPK data, unrotated).
-        let translation = almanac
-            .translate(root_frame, target_frame, epoch, None)
-            .map_err(|e| {
-                let root = root_display(root_frame_id);
-                format!("Anise translate error ('{root}' → '{target_frame_name}'): {e}")
-            })?;
-        let pos_root_wrt_target = translation.radius_km;
-
-        // almanac.rotate(from, to) → DCM R such that v_target = R * v_root
+        // Let ANISE perform the rotation using its available data.
+        // Call ANISE directly and keep the resulting rotation.
         let dcm = almanac
             .rotate(root_frame, target_frame, epoch)
             .map_err(|e| {
                 let root = root_display(root_frame_id);
-                format!("Anise rotate error ('{root}' → '{target_frame_name}'): {e}")
+                format!("Anise rotate error at row {i}, epoch {epoch} ('{root}' → '{target_frame_name}'): {e}")
             })?;
+
+        // almanac.translate(from, to, epoch) → radius_km is the position of `from`'s origin
+        // relative to `to`'s origin, in J2000 axes whatever either frame's orientation (the
+        // raw SPK data, unrotated).
+        // Same-origin frames need no SPK data. ANISE's translate fast path only checks
+        // full frame equality, so bypass it explicitly for different Earth orientations.
+
+        // Calculate the displacement of the root frame's origin relative to the target
+        // frame's origin, expressed in J2000 coordinates (km).
+        let pos_root_wrt_target = if root_frame.ephem_origin_match(target_frame) {
+            // Both frames share the same origin, so no translation is necessary.
+            // Their orientations may still differ (e.g., ITRF93 and GCRF).
+            Vector3::zeros()
+        } else {
+            // Different origins require SPK ephemeris data to determine their
+            // relative positions at the requested epoch.
+            almanac
+                .translate(root_frame, target_frame, epoch, None)
+                .map_err(|e| {
+                    let root = root_display(root_frame_id);
+                    format!(
+                        "Anise translate error at row {i}, epoch {epoch} \
+                         ('{root}' → '{target_frame_name}'): {e}; \
+                         check that loaded SPK ephemerides cover both origins at this epoch"
+                    )
+                })?
+                .radius_km
+        };
+
+        // Convert the direction cosine matrix (DCM) into a rotation matrix and
+        // quaternion for transforming positions and orientations, respectively.
         let rot_matrix: Rotation3<f64> = Rotation3::from_matrix_unchecked(dcm.rot_mat);
         let rot_quat: UnitQuaternion<f64> = UnitQuaternion::from_rotation_matrix(&rot_matrix);
 
@@ -257,7 +282,7 @@ pub fn transform_batch(
                     let dcm = almanac
                         .rotate(target_frame.with_orient(J2000), target_frame, epoch)
                         .map_err(|e| {
-                            format!("Anise rotate error ('J2000' → '{target_frame_name}'): {e}")
+                            format!("Anise rotate error at row {i}, epoch {epoch} ('J2000' → '{target_frame_name}'): {e}")
                         })?;
                     let rot = Rotation3::from_matrix_unchecked(dcm.rot_mat);
                     j2000_cache.insert(epoch_key, rot);
@@ -459,6 +484,63 @@ mod tests {
 
     fn read_output_quat(result: &RecordBatch, row: usize) -> [f64; 4] {
         StsColumns::try_new(result).unwrap().quaternion_at(row)
+    }
+
+    #[test]
+    fn test_rotation_missing_data_and_unknown_target_are_distinct() {
+        let almanac = Almanac::default();
+        let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
+        let (c, n) = epoch_to_parts(epoch);
+        let itrf93 = PrescribedId::astronomical_from_name("ITRF93").unwrap();
+        let gcrf = PrescribedId::astronomical_from_name("GCRF").unwrap();
+        let receiver = entity("receiver");
+        let resolver = fixed_resolver(vec![(receiver, itrf93, Isometry3::identity())]);
+
+        // Data requirements apply to both endpoints and to resolved entity roots,
+        // whether the missing orientation normally comes from BPC or planetary data.
+        for (frame, target) in [
+            (itrf93, "GCRF"),
+            (receiver, "GCRF"),
+            (gcrf, "ITRF93"),
+            (
+                PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                "GCRF",
+            ),
+            (gcrf, "IAU_EARTH"),
+            (
+                PrescribedId::astronomical_from_name("IAU_MARS").unwrap(),
+                "GCRF",
+            ),
+            (gcrf, "IAU_MARS"),
+        ] {
+            let mut builder = SpaceTimestampBuilder::new(1);
+            builder.append_spacetimestamp(
+                frame,
+                LengthUnit::m,
+                TimeScaleCode::TAI,
+                source(),
+                EstimateType::MEASURED,
+                [6_378_137.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                c,
+                n,
+                None,
+                None,
+            );
+            let batch = make_sts_batch(&mut builder);
+            let err = transform_batch(&batch, target, &almanac, LengthUnit::m, Some(&resolver))
+                .unwrap_err();
+            assert!(err.contains("Anise rotate error"), "{err}");
+            assert!(err.contains("row 0"), "{err}");
+            assert!(err.contains(&epoch.to_string()), "{err}");
+            assert!(err.contains("GCRF"), "{err}");
+
+            let err = transform_batch(&batch, "UNKNOWN_FRAME", &almanac, LengthUnit::m, None)
+                .unwrap_err();
+            assert!(err.contains("UNKNOWN_FRAME"), "{err}");
+            assert!(err.contains("Soloc's astronomical frame catalog"), "{err}");
+            assert!(!err.contains("BPC"), "{err}");
+        }
     }
 
     /// A frame the resolver places one hop from its root. `bot:cam` sits at [1, 0, 0] km
