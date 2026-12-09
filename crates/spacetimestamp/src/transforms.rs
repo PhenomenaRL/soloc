@@ -37,11 +37,11 @@
 //! # Estimate Type
 //!
 //! A transformed row is a derived value: it folds in every pose on both chains plus the
-//! ephemeris, and its covariance is dropped. Its `estimate_type` is the worst of the source
-//! row's and every composed pose's (see [`EstimateType::worst`]), then
+//! ephemeris, and its covariance is dropped (null). Its `estimate_type` is the worst of the
+//! source row's and every composed pose's (see [`EstimateType::worst`]), then
 //! [`derived`](EstimateType::derived): SIMULATED stays SIMULATED, everything else becomes
 //! ESTIMATED. A row already expressed in the target frame is not transformed and keeps its
-//! estimate type; only its units are converted.
+//! estimate type and covariances; only its units are converted.
 //!
 //! # Anise Convention
 //!
@@ -349,10 +349,22 @@ pub fn transform_batch(
         let pos_km = Vector3::new(row_unit.to_km(px), row_unit.to_km(py), row_unit.to_km(pz));
         let quat = UnitQuaternion::from_quaternion(Quaternion::new(qw, qx, qy, qz));
 
-        let (pos_km_out, quat_out, est_out) = if row_frame == target {
-            // Already in the target frame. Nothing is composed, so nothing is derived: only
-            // the units change below, and the row keeps its estimate type.
-            (pos_km, quat, est)
+        let (pos_km_out, quat_out, est_out, covariance_out) = if row_frame == target {
+            // Already in the target frame. Nothing is composed, so nothing is derived: the
+            // row keeps its estimate type and covariances, and only the units change. A
+            // position variance scales by the unit factor squared, so convert twice.
+            let position_covariance = cols.position_covariance_at(i).map(|c| {
+                c.map(|v| {
+                    let once = LengthUnit::convert(v, row_unit, target_unit);
+                    LengthUnit::convert(once, row_unit, target_unit)
+                })
+            });
+            (
+                pos_km,
+                quat,
+                est,
+                (position_covariance, cols.orientation_covariance_at(i)),
+            )
         } else {
             // Row frame → its root (rootA). Only entity frames go to the resolver: an
             // astronomical frame is a root already.
@@ -407,14 +419,15 @@ pub fn transform_batch(
                 est.worst(source.estimate)
                     .worst(target_chain.estimate)
                     .derived(),
+                // TODO(covariance): not yet propagated. Doing so needs the rotation Jacobian,
+                // C' = R·C·Rᵀ, plus each composed pose's covariance. Until then a transformed
+                // row carries none, rather than covariance silently expressed in the old frame.
+                (None, None),
             )
         };
 
         let pos_out = pos_km_out.map(|v| target_unit.from_km(v));
 
-        // TODO(covariance): not yet propagated. Doing so needs the rotation Jacobian,
-        // C' = R·C·Rᵀ, plus each composed pose's covariance. Until then the output carries
-        // none, rather than covariance silently expressed in the old frame.
         sts_builder.append_spacetimestamp(
             target,
             target_unit,
@@ -425,8 +438,8 @@ pub fn transform_batch(
             [quat_out.w, quat_out.i, quat_out.j, quat_out.k],
             centuries,
             ns,
-            None,
-            None,
+            covariance_out.0,
+            covariance_out.1,
         );
     }
 

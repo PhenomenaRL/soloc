@@ -47,6 +47,12 @@ pub const DURATION_CENTURIES_COLUMN: &str = "duration_centuries";
 /// Column name for the sub-century nanosecond half of a spacetimestamp row's duration.
 pub const DURATION_NS_COLUMN: &str = "duration_ns";
 
+/// Column name for the nullable upper-triangle position covariance on a spacetimestamp row.
+pub const POSITION_COVARIANCE_COLUMN: &str = "position_covariance";
+
+/// Column name for the nullable upper-triangle orientation covariance on a spacetimestamp row.
+pub const ORIENTATION_COVARIANCE_COLUMN: &str = "orientation_covariance";
+
 /// Appends one nullable `N`-element entry to a `FixedSizeListBuilder`.
 ///
 /// A null entry still needs `N` null values pushed into the child builder before the list
@@ -110,12 +116,12 @@ pub fn sts_schema() -> SchemaRef {
         Field::new("duration_centuries", DataType::Int16, false),
         Field::new("duration_ns", DataType::UInt64, false),
         Field::new(
-            "position_covariance",
+            POSITION_COVARIANCE_COLUMN,
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 6),
             true,
         ),
         Field::new(
-            "orientation_covariance",
+            ORIENTATION_COVARIANCE_COLUMN,
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 6),
             true,
         ),
@@ -138,6 +144,28 @@ pub struct StsColumns<'a> {
     quaternion: (&'a Float64Array, usize),
     centuries: &'a Int16Array,
     nanos: &'a UInt64Array,
+    /// `None` when the batch has no such column, which reads as every row being null.
+    position_covariance: Option<CovarianceColumn<'a>>,
+    orientation_covariance: Option<CovarianceColumn<'a>>,
+}
+
+/// A nullable `FixedSizeList(6, Float64)` covariance column: the list carries the row
+/// nulls, the flattened values the numbers.
+#[derive(Debug)]
+struct CovarianceColumn<'a> {
+    list: &'a FixedSizeListArray,
+    values: &'a Float64Array,
+}
+
+impl CovarianceColumn<'_> {
+    /// The 6 upper-triangle entries at `row`, or `None` if the row's entry is null.
+    fn at(&self, row: usize) -> Option<[f64; 6]> {
+        if self.list.is_null(row) {
+            return None;
+        }
+        let base = self.list.value_offset_at(row);
+        Some(core::array::from_fn(|k| self.values.value(base + k)))
+    }
 }
 
 fn as_id<'a>(arr: &'a ArrayRef, name: &str) -> Result<&'a FixedSizeBinaryArray, String> {
@@ -153,6 +181,27 @@ fn as_u8<'a>(arr: &'a ArrayRef, name: &str) -> Result<&'a UInt8Array, String> {
 /// Decodes a vocabulary code, naming the column and row so the error locates itself.
 fn decode_at<V: Vocabulary>(col: &UInt8Array, row: usize, name: &str) -> Result<V, String> {
     V::from_code(col.value(row)).map_err(|e| format!("'{name}' at row {row}: {e}"))
+}
+
+/// Resolves an optional covariance column; present but mistyped is an error.
+fn as_covariance<'a>(
+    arr: Option<&'a ArrayRef>,
+    name: &str,
+) -> Result<Option<CovarianceColumn<'a>>, String> {
+    let Some(arr) = arr else {
+        return Ok(None);
+    };
+    let list = arr
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .filter(|l| l.value_length() == 6)
+        .ok_or_else(|| format!("'{name}' is not a FixedSizeList of 6"))?;
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| format!("'{name}' list values are not Float64"))?;
+    Ok(Some(CovarianceColumn { list, values }))
 }
 
 /// Returns the flattened values and the list's Arrow offset, which a sliced batch needs.
@@ -181,12 +230,15 @@ impl<'a> StsColumns<'a> {
             None => None,
         };
 
-        let field = |name: &str| -> Result<&'a ArrayRef, String> {
+        let optional_field = |name: &str| -> Option<&'a ArrayRef> {
             match sts {
                 Some(s) => s.column_by_name(name),
                 None => batch.column_by_name(name),
             }
-            .ok_or_else(|| format!("'{name}' is missing from the spacetimestamp columns"))
+        };
+        let field = |name: &str| -> Result<&'a ArrayRef, String> {
+            optional_field(name)
+                .ok_or_else(|| format!("'{name}' is missing from the spacetimestamp columns"))
         };
 
         Ok(Self {
@@ -205,6 +257,14 @@ impl<'a> StsColumns<'a> {
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .ok_or_else(|| format!("'{DURATION_NS_COLUMN}' is not UInt64"))?,
+            position_covariance: as_covariance(
+                optional_field(POSITION_COVARIANCE_COLUMN),
+                POSITION_COVARIANCE_COLUMN,
+            )?,
+            orientation_covariance: as_covariance(
+                optional_field(ORIENTATION_COVARIANCE_COLUMN),
+                ORIENTATION_COVARIANCE_COLUMN,
+            )?,
         })
     }
 
@@ -289,6 +349,18 @@ impl<'a> StsColumns<'a> {
     /// The stored `(centuries, nanoseconds)` at `row`.
     pub fn epoch_parts_at(&self, row: usize) -> (i16, u64) {
         (self.centuries.value(row), self.nanos.value(row))
+    }
+
+    /// The position covariance at `row`, in the batch's own units squared, or `None` if it
+    /// is null or the batch has no such column.
+    pub fn position_covariance_at(&self, row: usize) -> Option<[f64; 6]> {
+        self.position_covariance.as_ref()?.at(row)
+    }
+
+    /// The orientation covariance at `row` (radians squared, so unit-independent), or `None`
+    /// if it is null or the batch has no such column.
+    pub fn orientation_covariance_at(&self, row: usize) -> Option<[f64; 6]> {
+        self.orientation_covariance.as_ref()?.at(row)
     }
 }
 
