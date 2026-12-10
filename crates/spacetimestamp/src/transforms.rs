@@ -227,7 +227,7 @@ fn root_to_root(
     let to_frame = anise_frame(to, epoch)?;
     let anise_err = |op: &str, e: &dyn std::fmt::Display| {
         format!(
-            "Anise {op} error ('{}' → '{}'): {e}",
+            "Anise {op} error at epoch {epoch} ('{}' → '{}'): {e}",
             frame_display(from),
             frame_display(to)
         )
@@ -237,35 +237,45 @@ fn root_to_root(
     let dcm = almanac
         .rotate(from_frame, to_frame, epoch)
         .map_err(|e| anise_err("rotate", &e))?;
-    let rotation = Rotation3::from_matrix_unchecked(dcm.rot_mat);
+    let rotation =
+        UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(dcm.rot_mat));
+
+    // Same origin, different axes (e.g. ITRF93 and GCRF, both Earth-centred): a pure
+    // rotation. Answered here rather than by `translate`, whose own shortcut only catches
+    // fully equal frames and would otherwise demand SPK data for a zero offset.
+    if from_frame.ephem_origin_match(to_frame) {
+        return Ok(Isometry3::from_parts(Translation3::identity(), rotation));
+    }
 
     // `from`'s origin relative to `to`'s, but in J2000 axes, whatever the frames' axes.
     let origin_j2000 = almanac
         .translate(from_frame, to_frame, epoch, None)
-        .map_err(|e| anise_err("translate", &e))?
+        .map_err(|e| {
+            format!(
+                "{}; check that the loaded SPK ephemerides cover both origins at this epoch",
+                anise_err("translate", &e)
+            )
+        })?
         .radius_km;
 
-    // Rotate that offset into `to`'s axes. Skipped when `to` already uses J2000 axes, or when
-    // the origins coincide (the offset is zero, and this way an almanac with no orientation
-    // data still works).
-    let j2000_to_target =
-        if to_frame.orientation_id == J2000 || from_frame.ephem_origin_match(to_frame) {
-            Rotation3::identity()
-        } else {
-            let dcm = almanac
-                .rotate(to_frame.with_orient(J2000), to_frame, epoch)
-                .map_err(|e| {
-                    format!(
-                        "Anise rotate error ('J2000' → '{}'): {e}",
-                        frame_display(to)
-                    )
-                })?;
-            Rotation3::from_matrix_unchecked(dcm.rot_mat)
-        };
+    // Rotate that offset into `to`'s axes, unless `to` already uses J2000 axes.
+    let j2000_to_target = if to_frame.orientation_id == J2000 {
+        Rotation3::identity()
+    } else {
+        let dcm = almanac
+            .rotate(to_frame.with_orient(J2000), to_frame, epoch)
+            .map_err(|e| {
+                format!(
+                    "Anise rotate error at epoch {epoch} ('J2000' → '{}'): {e}",
+                    frame_display(to)
+                )
+            })?;
+        Rotation3::from_matrix_unchecked(dcm.rot_mat)
+    };
 
     Ok(Isometry3::from_parts(
         Translation3::from(j2000_to_target * origin_j2000),
-        UnitQuaternion::from_rotation_matrix(&rotation),
+        rotation,
     ))
 }
 
@@ -291,6 +301,13 @@ fn root_to_root(
 /// entity frame with no resolver given, or an unreadable spacetimestamp column;
 /// [`Unresolved`](TransformError::Unresolved) when the resolver cannot place a frame at a
 /// row's epoch or the almanac cannot cross between two roots.
+///
+/// # Kernels
+/// Only crossing between two different astronomical roots consults the almanac, at each
+/// row's epoch. Rows already in the target frame, and transforms within one tree, need no
+/// kernels. A change of axes between roots that share an origin (e.g. ITRF93 ↔ GCRF) needs
+/// orientation data only (an Earth `.bpc`, or planetary constants for `IAU_*` frames);
+/// different origins additionally need SPK ephemerides covering both.
 pub fn transform_batch(
     batch: &RecordBatch,
     target: PrescribedId,
@@ -403,7 +420,7 @@ pub fn transform_batch(
                     Some(iso) => *iso,
                     None => {
                         let iso = root_to_root(almanac, source.root, target_chain.root, epoch)
-                            .map_err(Unresolved)?;
+                            .map_err(|e| Unresolved(format!("row {i}: {e}")))?;
                         almanac_cache.insert(key, iso);
                         iso
                     }
@@ -612,6 +629,57 @@ mod tests {
 
     fn read_output_quat(result: &RecordBatch, row: usize) -> [f64; 4] {
         StsColumns::try_new(result).unwrap().quaternion_at(row)
+    }
+
+    #[test]
+    fn test_rotation_missing_data_and_unknown_target_are_distinct() {
+        let almanac = Almanac::default();
+        let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
+        let (c, n) = epoch_to_parts(epoch);
+        let frame = |name: &str| PrescribedId::astronomical_from_name(name).unwrap();
+        let (itrf93, gcrf) = (frame("ITRF93"), frame("GCRF"));
+        let receiver = entity("receiver");
+        let resolver = fixed_resolver(vec![(receiver, itrf93, Isometry3::identity())]);
+
+        // Data requirements apply to both endpoints and to resolved entity roots,
+        // whether the missing orientation normally comes from BPC or planetary data.
+        for (row_frame, target) in [
+            (itrf93, gcrf),
+            (receiver, gcrf),
+            (gcrf, itrf93),
+            (frame("IAU_EARTH"), gcrf),
+            (gcrf, frame("IAU_EARTH")),
+            (frame("IAU_MARS"), gcrf),
+            (gcrf, frame("IAU_MARS")),
+        ] {
+            let mut builder = SpaceTimestampBuilder::new(1);
+            builder.append_spacetimestamp(
+                row_frame,
+                LengthUnit::m,
+                TimeScaleCode::TAI,
+                source(),
+                EstimateType::MEASURED,
+                [6_378_137.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                c,
+                n,
+                None,
+                None,
+            );
+            let batch = make_sts_batch(&mut builder);
+            let err = transform_batch(&batch, target, &almanac, LengthUnit::m, Some(&resolver))
+                .unwrap_err();
+            assert!(matches!(err, TransformError::Unresolved(_)), "{err}");
+            let err = err.to_string();
+            assert!(err.contains("Anise rotate error"), "{err}");
+            assert!(err.contains("row 0"), "{err}");
+            assert!(err.contains(&epoch.to_string()), "{err}");
+            assert!(err.contains("GCRF"), "{err}");
+        }
+
+        // An unknown frame name never reaches a transform: it fails when the id is minted.
+        let err = PrescribedId::astronomical_from_name("UNKNOWN_FRAME").unwrap_err();
+        assert!(err.contains("UNKNOWN_FRAME"), "{err}");
     }
 
     /// A frame the resolver places one hop from its root. `bot:cam` sits at [1, 0, 0] km

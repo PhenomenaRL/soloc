@@ -797,7 +797,10 @@ mod tests {
         assert_eq!(frame_pair("ITRF93"), Some((399, 3000)));
         assert_eq!(frame_name(399, 3000), Some("ITRF93"));
 
-        assert_eq!(resolve_astronomical_frame("ITRF93"), Some(EARTH_ITRF93));
+        assert_eq!(
+            frame_pair("ITRF93").map(|(e, o)| Frame::new(e, o)),
+            Some(EARTH_ITRF93)
+        );
 
         let id = PrescribedId::astronomical_from_name("ITRF93").unwrap();
 
