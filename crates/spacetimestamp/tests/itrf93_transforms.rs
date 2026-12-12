@@ -66,6 +66,11 @@ fn local_almanac() -> Almanac {
     almanac
 }
 
+/// The id of a catalogued astronomical frame, as a transform target.
+fn id(name: &str) -> PrescribedId {
+    PrescribedId::astronomical_from_name(name).unwrap()
+}
+
 fn epoch(year: i32) -> Epoch {
     Epoch::from_gregorian_tai_at_midnight(year, 1, 1)
 }
@@ -113,7 +118,7 @@ fn itrf93_identity_and_unit_conversion_need_no_kernels() {
     let input_quaternion = UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z));
 
     for output_unit in [LengthUnit::m, LengthUnit::km] {
-        let output = transform_batch(&input, "ITRF93", &almanac, output_unit, None).unwrap();
+        let output = transform_batch(&input, id("ITRF93"), &almanac, output_unit, None).unwrap();
         validate_spacetimestamp_batch(&output).unwrap();
         let actual = StsColumns::try_new(&output).unwrap();
         for row in 0..input.num_rows() {
@@ -165,7 +170,7 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
         validate_spacetimestamp_batch(&input).unwrap();
         let original = StsColumns::try_new(&input).unwrap();
         for output_unit in [LengthUnit::m, LengthUnit::km] {
-            let output = transform_batch(&input, to, &almanac, output_unit, None).unwrap();
+            let output = transform_batch(&input, id(to), &almanac, output_unit, None).unwrap();
             validate_spacetimestamp_batch(&output).unwrap();
             let actual = StsColumns::try_new(&output).unwrap();
             for (row, &(at, _)) in samples.iter().enumerate() {
@@ -190,10 +195,7 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
                     let expected_axis = rotation.rot_mat * (input_quaternion * axis);
                     assert!((actual_quaternion * axis - expected_axis).norm() < 1e-12);
                 }
-                assert_eq!(
-                    actual.frame_at(row).unwrap(),
-                    PrescribedId::astronomical_from_name(to).unwrap()
-                );
+                assert_eq!(actual.frame_at(row).unwrap(), id(to));
                 assert_eq!(actual.units_at(row).unwrap(), output_unit);
                 assert_eq!(
                     actual.source_at(row).unwrap(),
@@ -203,9 +205,10 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
                     actual.timescale_at(row).unwrap(),
                     original.timescale_at(row).unwrap()
                 );
+                // A transformed row is derived: MEASURED in, ESTIMATED out.
                 assert_eq!(
                     actual.estimate_at(row).unwrap(),
-                    original.estimate_at(row).unwrap()
+                    original.estimate_at(row).unwrap().derived()
                 );
                 assert_eq!(actual.epoch_parts_at(row), original.epoch_parts_at(row));
             }
@@ -220,7 +223,7 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
             }
 
             let round_trip =
-                transform_batch(&output, from, &almanac, LengthUnit::km, None).unwrap();
+                transform_batch(&output, id(from), &almanac, LengthUnit::km, None).unwrap();
             let recovered = StsColumns::try_new(&round_trip).unwrap();
             for row in 0..samples.len() {
                 assert!(
@@ -245,7 +248,9 @@ fn missing_earth_orientation_data_returns_an_error() {
     without_bpc.bpc_data.clear();
     for (from, to, _, _) in FRAME_PAIRS {
         let input = batch(from, &[(epoch(2020), LengthUnit::m)]);
-        let error = transform_batch(&input, to, &without_bpc, LengthUnit::m, None).unwrap_err();
+        let error = transform_batch(&input, id(to), &without_bpc, LengthUnit::m, None)
+            .unwrap_err()
+            .to_string();
 
         // Missing ITRF93 orientation data must make the rotation fail.
         assert!(error.contains("Anise rotate error"), "{error}");
@@ -259,12 +264,13 @@ fn missing_earth_orientation_data_returns_an_error() {
         let input = batch(from, &[(epoch(2020), LengthUnit::m)]);
         let error = transform_batch(
             &input,
-            to,
+            id(to),
             &without_planetary_constants,
             LengthUnit::m,
             None,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("Anise rotate error"), "{error}");
         assert!(error.contains("row 0"), "{error}");
         assert!(error.contains(&epoch(2020).to_string()), "{error}");
@@ -286,7 +292,9 @@ fn earth_bpc_coverage_is_checked_for_the_observation_row_in_both_directions() {
         let at = epoch_from_parts(centuries, nanos, TimeScaleCode::TAI.into());
         for (from, to, _, _) in FRAME_PAIRS {
             let input = batch(from, &[(epoch(2020), LengthUnit::m), (at, LengthUnit::m)]);
-            let error = transform_batch(&input, to, &almanac, LengthUnit::m, None).unwrap_err();
+            let error = transform_batch(&input, id(to), &almanac, LengthUnit::m, None)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Anise rotate error"), "{error}");
             assert!(error.contains("row 1"), "{error}");
             assert!(error.contains(&at.to_string()), "{error}");

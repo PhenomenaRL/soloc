@@ -306,6 +306,44 @@ impl EstimateType {
             Self::SIMULATED => 2,
         }
     }
+
+    /// How far a value is from a direct observation; higher is further.
+    ///
+    /// Kept apart from [`priority`](Self::priority) on purpose: the two orders agree today,
+    /// but one ranks rows for a tie-break and the other combines inputs to a derived value,
+    /// so a future member may well need different positions in each.
+    fn severity(self) -> u8 {
+        match self {
+            Self::MEASURED => 0,
+            Self::ESTIMATED => 1,
+            Self::SIMULATED => 2,
+        }
+    }
+
+    /// The less direct of `self` and `other`: what a value composed from both can claim.
+    ///
+    /// Severity order is `SIMULATED > ESTIMATED > MEASURED`, so a pose chain with one
+    /// simulated hop is simulated as a whole.
+    pub fn worst(self, other: Self) -> Self {
+        if other.severity() > self.severity() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The estimate type of a value *derived* from one of this type, e.g. by a frame
+    /// transform that composes poses and ephemerides.
+    ///
+    /// SIMULATED stays SIMULATED: that is provenance, which no computation changes. Anything
+    /// else becomes ESTIMATED, since the derived value carries error from every input that
+    /// went into it and is no longer a direct observation.
+    pub fn derived(self) -> Self {
+        match self {
+            Self::SIMULATED => Self::SIMULATED,
+            Self::MEASURED | Self::ESTIMATED => Self::ESTIMATED,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +530,31 @@ mod tests {
     fn estimate_priority_ranks_measured_first() {
         assert!(EstimateType::MEASURED.priority() < EstimateType::ESTIMATED.priority());
         assert!(EstimateType::ESTIMATED.priority() < EstimateType::SIMULATED.priority());
+    }
+
+    /// Checks that `worst` returns the less direct of two estimate types, in either order.
+    #[test]
+    fn estimate_worst_picks_the_least_direct_in_either_order() {
+        use EstimateType::{ESTIMATED, MEASURED, SIMULATED};
+        for (a, b, worst) in [
+            (MEASURED, MEASURED, MEASURED),
+            (MEASURED, ESTIMATED, ESTIMATED),
+            (MEASURED, SIMULATED, SIMULATED),
+            (ESTIMATED, ESTIMATED, ESTIMATED),
+            (ESTIMATED, SIMULATED, SIMULATED),
+            (SIMULATED, SIMULATED, SIMULATED),
+        ] {
+            assert_eq!(a.worst(b), worst, "{a:?}.worst({b:?})");
+            assert_eq!(b.worst(a), worst, "{b:?}.worst({a:?})");
+        }
+    }
+
+    /// Checks that `derived` keeps SIMULATED and turns MEASURED and ESTIMATED into ESTIMATED.
+    #[test]
+    fn estimate_derived_keeps_simulated_and_estimates_the_rest() {
+        assert_eq!(EstimateType::MEASURED.derived(), EstimateType::ESTIMATED);
+        assert_eq!(EstimateType::ESTIMATED.derived(), EstimateType::ESTIMATED);
+        assert_eq!(EstimateType::SIMULATED.derived(), EstimateType::SIMULATED);
     }
 
     /// Mirrors `identity::tests::id_field_carries_the_uuid_extension`: assert the metadata
