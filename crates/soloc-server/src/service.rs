@@ -774,6 +774,7 @@ mod tests {
     use super::*;
     use anise::almanac::Almanac;
     use soloc_ledger::schemas::entity::EntityBuilder;
+    use spacetimestamp::schema::StsColumns;
     use spacetimestamp::vocabulary::{EstimateType, TimeScaleCode};
 
     /// Mints a test entity id under the `demo` authority.
@@ -1244,6 +1245,180 @@ mod tests {
             wire(r#"{"id": "00112233445566778899aabbccddeeff"}"#).is_err(),
             "version and variant bits must be checked"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // DoExchange targets
+    // -----------------------------------------------------------------------
+
+    fn descriptor(json: &str) -> ExchangeDescriptor {
+        serde_json::from_str(json).expect("test descriptor JSON is valid")
+    }
+
+    /// Sends `batch` through DoExchange under the `cmd` descriptor and decodes the replies.
+    async fn exchange(
+        service: SolocFlightService,
+        cmd: &str,
+        batch: RecordBatch,
+    ) -> Result<Vec<RecordBatch>, Status> {
+        let mut client = serve(service).await;
+        let mut messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .build(futures::stream::iter([Ok(batch)]))
+            .try_collect()
+            .await
+            .unwrap();
+        messages.insert(
+            0,
+            FlightData::new().with_descriptor(FlightDescriptor::new_cmd(cmd.as_bytes().to_vec())),
+        );
+        let replies: Vec<FlightData> = client
+            .do_exchange(futures::stream::iter(messages))
+            .await?
+            .into_inner()
+            .try_collect()
+            .await?;
+        FlightRecordBatchStream::new_from_flight_data(futures::stream::iter(
+            replies.into_iter().map(Ok),
+        ))
+        .try_collect()
+        .await
+        .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    /// A service whose ledger places `demo:truck` 100 km along Earth's x axis.
+    async fn service_with_truck() -> SolocFlightService {
+        let service = make_service().await;
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        service
+            .state
+            .ledger
+            .write()
+            .unwrap()
+            .append(entity_rows(demo("truck"), earth, 100.0, 0..1))
+            .unwrap();
+        service
+    }
+
+    /// Checks that a descriptor needs exactly one of `target_frame` and `target`, rejects
+    /// an unknown frame name, and accepts every `WireId` form for `target`.
+    #[test]
+    fn test_exchange_descriptor_needs_exactly_one_target() {
+        let code = |json: &str| descriptor(json).target_id().unwrap_err().code();
+        assert_eq!(code(r#"{}"#), tonic::Code::InvalidArgument);
+        assert_eq!(
+            code(r#"{"target_frame": "GCRF", "target": {"authority": "demo", "name": "truck"}}"#),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            code(r#"{"target_frame": "NOT_A_FRAME"}"#),
+            tonic::Code::InvalidArgument
+        );
+
+        let id = |json: &str| descriptor(json).target_id().unwrap();
+        let gcrf = PrescribedId::astronomical_from_name("GCRF").unwrap();
+        assert_eq!(id(r#"{"target_frame": "GCRF"}"#), gcrf);
+        assert_eq!(
+            id(r#"{"target": {"ephemeris_id": 399, "orientation_id": 1}}"#),
+            gcrf
+        );
+        assert_eq!(
+            id(r#"{"target": {"authority": "demo", "name": "truck"}}"#),
+            demo("truck")
+        );
+        let hex = format!(
+            r#"{{"target": {{"id": "{}"}}}}"#,
+            demo("truck").to_hyphenated()
+        );
+        assert_eq!(id(&hex), demo("truck"));
+    }
+
+    /// Checks that `exchange_target` accepts an entity in the ledger and rejects an unknown
+    /// entity, an abstract id and an unknown unit code as `InvalidArgument`.
+    #[tokio::test]
+    async fn test_exchange_target_is_validated_against_the_ledger() {
+        let service = service_with_truck().await;
+        let check = |json: &str| exchange_target(&service.state, &descriptor(json));
+
+        let truck = check(r#"{"target": {"authority": "demo", "name": "truck"}}"#).unwrap();
+        assert_eq!(truck.id, demo("truck"));
+        assert_eq!(truck.units, LengthUnit::km);
+
+        let abstract_id = PrescribedId::abstract_source("test", "src").unwrap();
+        for json in [
+            r#"{"target": {"authority": "demo", "name": "ghost"}}"#.to_string(),
+            format!(
+                r#"{{"target": {{"id": "{}"}}}}"#,
+                abstract_id.to_hyphenated()
+            ),
+            r#"{"target_frame": "GCRF", "target_units": 0}"#.to_string(),
+        ] {
+            let err = check(&json).err().expect(&json);
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{json}: {err}");
+        }
+    }
+
+    /// Checks the status each `TransformError` kind maps to.
+    #[test]
+    fn test_transform_errors_map_to_the_status_that_says_who_can_fix_them() {
+        for (error, code) in [
+            (
+                TransformError::InvalidInput("x".into()),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                TransformError::Unresolved("x".into()),
+                tonic::Code::FailedPrecondition,
+            ),
+            (TransformError::Internal("x".into()), tonic::Code::Internal),
+        ] {
+            assert_eq!(transform_status(error).code(), code);
+        }
+    }
+
+    /// Checks over a real connection that rows exchanged with an entity `target` come back
+    /// in that entity's frame: 103 km from Earth is 3 km from a truck 100 km out.
+    #[tokio::test]
+    async fn test_do_exchange_into_an_entity_target() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let rows = entity_rows(demo("bot"), earth, 103.0, 0..1);
+
+        let replies = exchange(
+            service_with_truck().await,
+            r#"{"target": {"authority": "demo", "name": "truck"}}"#,
+            rows,
+        )
+        .await
+        .expect("exchange into a known entity should succeed");
+
+        let out = StsColumns::try_new(&replies[0]).unwrap();
+        assert_eq!(out.frame_at(0).unwrap(), demo("truck"));
+        assert!((out.position_at(0)[0] - 3.0).abs() < 1e-9);
+        assert_eq!(out.estimate_at(0).unwrap(), EstimateType::ESTIMATED);
+    }
+
+    /// Checks over a real connection that an unknown target returns `InvalidArgument` and
+    /// a row frame the ledger cannot place returns `FailedPrecondition`.
+    #[tokio::test]
+    async fn test_do_exchange_maps_failures_to_client_and_precondition_errors() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+
+        let err = exchange(
+            service_with_truck().await,
+            r#"{"target": {"authority": "demo", "name": "ghost"}}"#,
+            entity_rows(demo("bot"), earth, 1.0, 0..1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+
+        let err = exchange(
+            service_with_truck().await,
+            r#"{"target_frame": "Earth"}"#,
+            entity_rows(demo("bot"), demo("ghost"), 1.0, 0..1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
     }
 
     /// The name half of federation, mirroring the topology round trip: a peer's exported

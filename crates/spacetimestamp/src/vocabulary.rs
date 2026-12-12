@@ -532,6 +532,31 @@ mod tests {
         assert!(EstimateType::ESTIMATED.priority() < EstimateType::SIMULATED.priority());
     }
 
+    /// Checks that `worst` returns the less direct of two estimate types, in either order.
+    #[test]
+    fn estimate_worst_picks_the_least_direct_in_either_order() {
+        use EstimateType::{ESTIMATED, MEASURED, SIMULATED};
+        for (a, b, worst) in [
+            (MEASURED, MEASURED, MEASURED),
+            (MEASURED, ESTIMATED, ESTIMATED),
+            (MEASURED, SIMULATED, SIMULATED),
+            (ESTIMATED, ESTIMATED, ESTIMATED),
+            (ESTIMATED, SIMULATED, SIMULATED),
+            (SIMULATED, SIMULATED, SIMULATED),
+        ] {
+            assert_eq!(a.worst(b), worst, "{a:?}.worst({b:?})");
+            assert_eq!(b.worst(a), worst, "{b:?}.worst({a:?})");
+        }
+    }
+
+    /// Checks that `derived` keeps SIMULATED and turns MEASURED and ESTIMATED into ESTIMATED.
+    #[test]
+    fn estimate_derived_keeps_simulated_and_estimates_the_rest() {
+        assert_eq!(EstimateType::MEASURED.derived(), EstimateType::ESTIMATED);
+        assert_eq!(EstimateType::ESTIMATED.derived(), EstimateType::ESTIMATED);
+        assert_eq!(EstimateType::SIMULATED.derived(), EstimateType::SIMULATED);
+    }
+
     /// Mirrors `identity::tests::id_field_carries_the_uuid_extension`: assert the metadata
     /// directly rather than by rebuilding it with the constructor under test.
     #[test]

@@ -3159,6 +3159,184 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Entity-target transforms
+    // -----------------------------------------------------------------------
+
+    /// One MEASURED km row placing `entity_id` at `x` along `frame_id`'s x axis.
+    fn entity_row(entity_id: PrescribedId, frame_id: PrescribedId, x: f64, ns: u64) -> RecordBatch {
+        entity_row_as(EstimateType::MEASURED, entity_id, frame_id, x, ns)
+    }
+
+    /// [`entity_row`] with the given estimate type.
+    fn entity_row_as(
+        estimate: EstimateType,
+        entity_id: PrescribedId,
+        frame_id: PrescribedId,
+        x: f64,
+        ns: u64,
+    ) -> RecordBatch {
+        use crate::schemas::entity::EntityBuilder;
+        let mut b = EntityBuilder::new(1);
+        b.append_entity(
+            entity_id,
+            frame_id,
+            LengthUnit::km,
+            TimeScaleCode::TAI,
+            test_source(),
+            estimate,
+            [x, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            0,
+            ns,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        b.flush()
+    }
+
+    fn concat(batches: &[RecordBatch]) -> RecordBatch {
+        arrow::compute::concat_batches(&batches[0].schema(), batches).unwrap()
+    }
+
+    /// `ledger.transform` into `target`, in km, with an empty almanac.
+    fn transform_to(
+        ledger: &Ledger,
+        batch: &RecordBatch,
+        target: PrescribedId,
+    ) -> Result<RecordBatch, TransformError> {
+        ledger.transform(batch, target, LengthUnit::km, &Almanac::default())
+    }
+
+    fn output_x(result: &RecordBatch, row: usize) -> f64 {
+        StsColumns::try_new(result).unwrap().position_at(row)[0]
+    }
+
+    /// Checks that `contains_entity` is true for every entity in the topology, including
+    /// one that arrived only through merged topology, and false for an unknown one.
+    #[test]
+    fn test_contains_entity_covers_every_entity_in_the_topology() {
+        let ledger = make_two_hop_ledger();
+        assert!(ledger.contains_entity(demo("facility")));
+        assert!(ledger.contains_entity(demo("robot")));
+        assert!(!ledger.contains_entity(demo("ghost")));
+
+        let mut peer = make_entity_ledger();
+        peer.merge_topology(&ledger.export_topology().unwrap())
+            .unwrap();
+        assert!(peer.contains_entity(demo("robot")));
+    }
+
+    /// Checks that rows in Earth, in an ancestor, and in the target itself all land in the
+    /// target's frame, and that nothing is appended. The robot is 5 km past the facility,
+    /// which is 50 km from Earth.
+    #[test]
+    fn test_transform_into_an_entity_frame() {
+        let ledger = make_two_hop_ledger();
+        let observations = concat(&[
+            entity_row(demo("a"), earth_frame(), 56.0, 0),
+            entity_row(demo("b"), demo("facility"), 3.0, 0),
+            entity_row(demo("c"), demo("robot"), 1.0, 0),
+        ]);
+
+        let result = transform_to(&ledger, &observations, demo("robot")).unwrap();
+
+        let out = StsColumns::try_new(&result).unwrap();
+        for (row, x) in [(0, 1.0), (1, -2.0), (2, 1.0)] {
+            assert!((output_x(&result, row) - x).abs() < 1e-9, "row {row}");
+            assert_eq!(out.frame_at(row).unwrap(), demo("robot"));
+        }
+        assert!(!ledger.contains_entity(demo("a")));
+    }
+
+    /// Checks that the target is placed at each row's epoch across a re-parenting: 10 + 1 km
+    /// out through the hangar before it, 500 km out directly under Earth after.
+    #[test]
+    fn test_transform_follows_a_target_reparented_mid_batch() {
+        let mut ledger = make_entity_ledger();
+        ledger
+            .append(entity_row(demo("hangar"), earth_frame(), 10.0, 0))
+            .unwrap();
+        ledger
+            .append(entity_row(demo("drone"), demo("hangar"), 1.0, 0))
+            .unwrap();
+        ledger
+            .append(entity_row(demo("drone"), earth_frame(), 500.0, 1_000))
+            .unwrap();
+        let observations = concat(&[
+            entity_row(demo("obs"), earth_frame(), 600.0, 0),
+            entity_row(demo("obs"), earth_frame(), 600.0, 1_000),
+        ]);
+
+        let result = transform_to(&ledger, &observations, demo("drone")).unwrap();
+
+        assert!((output_x(&result, 0) - 589.0).abs() < 1e-9);
+        assert!((output_x(&result, 1) - 100.0).abs() < 1e-9);
+    }
+
+    /// Checks that a chain's estimate type is the worst of its poses, an astronomical frame
+    /// resolves as MEASURED, and a transform through a SIMULATED pose outputs SIMULATED.
+    #[test]
+    fn test_estimate_type_follows_the_worst_pose_on_the_chain() {
+        let mut ledger = make_entity_ledger();
+        ledger
+            .append(entity_row_as(
+                EstimateType::SIMULATED,
+                demo("facility"),
+                earth_frame(),
+                50.0,
+                0,
+            ))
+            .unwrap();
+        ledger
+            .append(entity_row(demo("robot"), demo("facility"), 5.0, 0))
+            .unwrap();
+        ledger
+            .append(entity_row(demo("beacon"), earth_frame(), 1.0, 0))
+            .unwrap();
+
+        let estimate = |id| ledger.resolve_to_root(id, j2000()).unwrap().estimate;
+        assert_eq!(estimate(demo("robot")), EstimateType::SIMULATED);
+        assert_eq!(estimate(demo("beacon")), EstimateType::MEASURED);
+        assert_eq!(estimate(earth_frame()), EstimateType::MEASURED);
+
+        let observation = entity_row(demo("obs"), earth_frame(), 60.0, 0);
+        let result = transform_to(&ledger, &observation, demo("robot")).unwrap();
+        let out = StsColumns::try_new(&result).unwrap();
+        assert_eq!(out.estimate_at(0).unwrap(), EstimateType::SIMULATED);
+    }
+
+    /// Checks that a target entity not in the ledger fails as `InvalidInput`.
+    #[test]
+    fn test_transform_to_an_unknown_entity_is_invalid_input() {
+        let ledger = make_two_hop_ledger();
+        let observation = entity_row(demo("obs"), earth_frame(), 1.0, 0);
+
+        let err = transform_to(&ledger, &observation, demo("ghost")).unwrap_err();
+
+        assert!(matches!(err, TransformError::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("not in this ledger"), "{err}");
+    }
+
+    /// Checks that a target known only from merged topology, with no pose to place it,
+    /// fails as `Unresolved`.
+    #[test]
+    fn test_transform_to_an_entity_with_no_pose_is_unresolved() {
+        let mut peer = make_entity_ledger();
+        peer.merge_topology(&make_two_hop_ledger().export_topology().unwrap())
+            .unwrap();
+        let observation = entity_row(demo("obs"), earth_frame(), 1.0, 0);
+
+        let err = transform_to(&peer, &observation, demo("robot")).unwrap_err();
+
+        assert!(matches!(err, TransformError::Unresolved(_)), "{err}");
+        assert!(err.to_string().contains("not found in ledger"), "{err}");
+    }
+
+    // -----------------------------------------------------------------------
     // pose cache tests
     // -----------------------------------------------------------------------
 

@@ -983,6 +983,448 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Entity targets, estimate types, covariance and errors
+    //
+    // Every chain here ends in Earth, so the almanac is never consulted and an empty one
+    // is enough.
+    // -----------------------------------------------------------------------
+
+    /// One input row. `ns` is TAI nanoseconds past J2000.
+    struct Row {
+        frame: PrescribedId,
+        unit: LengthUnit,
+        estimate: EstimateType,
+        pos: [f64; 3],
+        quat: UnitQuaternion<f64>,
+        ns: u64,
+        position_covariance: Option<[f64; 6]>,
+        orientation_covariance: Option<[f64; 6]>,
+    }
+
+    impl Row {
+        /// A MEASURED km row at J2000 with identity orientation and no covariance.
+        fn at(frame: PrescribedId, pos: [f64; 3]) -> Self {
+            Self {
+                frame,
+                unit: LengthUnit::km,
+                estimate: EstimateType::MEASURED,
+                pos,
+                quat: UnitQuaternion::identity(),
+                ns: 0,
+                position_covariance: None,
+                orientation_covariance: None,
+            }
+        }
+    }
+
+    fn batch_of(rows: &[Row]) -> RecordBatch {
+        let mut builder = SpaceTimestampBuilder::new(rows.len());
+        for r in rows {
+            builder.append_spacetimestamp(
+                r.frame,
+                r.unit,
+                TimeScaleCode::TAI,
+                source(),
+                r.estimate,
+                r.pos,
+                [r.quat.w, r.quat.i, r.quat.j, r.quat.k],
+                0,
+                r.ns,
+                r.position_covariance,
+                r.orientation_covariance,
+            );
+        }
+        make_sts_batch(&mut builder)
+    }
+
+    fn earth() -> PrescribedId {
+        PrescribedId::astronomical_from_name("Earth").unwrap()
+    }
+
+    fn tai_ns(ns: u64) -> Epoch {
+        epoch_from_parts(0, ns, TimeScaleCode::TAI.into())
+    }
+
+    /// A translation by `t` km after a rotation of `deg` degrees about z.
+    fn pose(t: [f64; 3], deg: f64) -> Isometry3<f64> {
+        Isometry3::from_parts(
+            Translation3::new(t[0], t[1], t[2]),
+            UnitQuaternion::from_axis_angle(&Vector3::z_axis(), deg.to_radians()),
+        )
+    }
+
+    fn assert_pos(result: &RecordBatch, row: usize, expected: [f64; 3]) {
+        let got = Vector3::from(read_output_pos(result, row));
+        assert!(
+            (got - Vector3::from(expected)).norm() < 1e-9,
+            "row {row}: expected {expected:?}, got {got:?}"
+        );
+    }
+
+    fn output_quat(result: &RecordBatch, row: usize) -> UnitQuaternion<f64> {
+        let [w, x, y, z] = read_output_quat(result, row);
+        UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z))
+    }
+
+    fn output_estimate(result: &RecordBatch, row: usize) -> EstimateType {
+        StsColumns::try_new(result)
+            .unwrap()
+            .estimate_at(row)
+            .unwrap()
+    }
+
+    /// Transforms with an empty almanac, so any cross-root step would fail loudly.
+    fn run(
+        batch: &RecordBatch,
+        target: PrescribedId,
+        resolver: &dyn Fn(PrescribedId, Epoch) -> Result<ResolvedFrame, String>,
+    ) -> Result<RecordBatch, TransformError> {
+        transform_batch(
+            batch,
+            target,
+            &Almanac::default(),
+            LengthUnit::km,
+            Some(resolver),
+        )
+    }
+
+    /// Checks a transform into a sibling whose frame is rotated, so the target's rotation
+    /// must be inverted along with its offset. The truck is at (100, 0, 0) turned 90° about
+    /// z and the drone at (100, 10, 0), so the drone is 10 km along the truck's +x, turned
+    /// -90°.
+    #[test]
+    fn test_entity_target_sibling_in_a_rotated_frame() {
+        let (truck, drone) = (entity("truck"), entity("drone"));
+        let resolver = fixed_resolver(vec![
+            (truck, earth(), pose([100.0, 0.0, 0.0], 90.0)),
+            (drone, earth(), pose([100.0, 10.0, 0.0], 0.0)),
+        ]);
+
+        let result = run(&batch_of(&[Row::at(drone, [0.0; 3])]), truck, &resolver).unwrap();
+
+        assert_pos(&result, 0, [10.0, 0.0, 0.0]);
+        let expected = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -90f64.to_radians());
+        assert!(output_quat(&result, 0).angle_to(&expected) < 1e-12);
+        assert_eq!(
+            StsColumns::try_new(&result).unwrap().frame_at(0).unwrap(),
+            truck
+        );
+    }
+
+    /// Checks transforms up and down one tree. The drone is 2 km past the truck, which is
+    /// 100 km from Earth.
+    #[test]
+    fn test_entity_target_ancestor_and_descendant() {
+        let (truck, drone) = (entity("truck"), entity("drone"));
+        let resolver = fixed_resolver(vec![
+            (truck, earth(), pose([100.0, 0.0, 0.0], 0.0)),
+            (drone, earth(), pose([102.0, 0.0, 0.0], 0.0)),
+        ]);
+
+        // Drone frame into its ancestor, the truck.
+        let up = run(
+            &batch_of(&[Row::at(drone, [1.0, 0.0, 0.0])]),
+            truck,
+            &resolver,
+        )
+        .unwrap();
+        assert_pos(&up, 0, [3.0, 0.0, 0.0]);
+
+        // Earth and truck frames into their descendant, the drone.
+        let rows = [
+            Row::at(earth(), [105.0, 0.0, 0.0]),
+            Row::at(truck, [5.0, 0.0, 0.0]),
+        ];
+        let down = run(&batch_of(&rows), drone, &resolver).unwrap();
+        assert_pos(&down, 0, [3.0, 0.0, 0.0]);
+        assert_pos(&down, 1, [3.0, 0.0, 0.0]);
+    }
+
+    /// Checks that a moving target is placed at each row's epoch, not once per batch.
+    #[test]
+    fn test_moving_target_is_placed_at_each_rows_epoch() {
+        let truck = entity("truck");
+        let resolver = move |frame: PrescribedId, at: Epoch| {
+            assert_eq!(frame, truck);
+            let x = if at == tai_ns(0) {
+                100.0
+            } else if at == tai_ns(50) {
+                150.0
+            } else {
+                return Err(format!("no pose at {at}"));
+            };
+            Ok(ResolvedFrame::new(
+                earth(),
+                pose([x, 0.0, 0.0], 0.0),
+                EstimateType::MEASURED,
+            ))
+        };
+        let rows = [
+            Row::at(earth(), [200.0, 0.0, 0.0]),
+            Row {
+                ns: 50,
+                ..Row::at(earth(), [200.0, 0.0, 0.0])
+            },
+        ];
+
+        let result = run(&batch_of(&rows), truck, &resolver).unwrap();
+
+        assert_pos(&result, 0, [100.0, 0.0, 0.0]);
+        assert_pos(&result, 1, [50.0, 0.0, 0.0]);
+    }
+
+    /// Checks that Earth → entity → Earth returns every row's position and orientation.
+    #[test]
+    fn test_round_trip_through_an_entity_target() {
+        let truck = entity("truck");
+        let truck_pose = Isometry3::from_parts(
+            Translation3::new(100.0, 20.0, -5.0),
+            UnitQuaternion::from_axis_angle(
+                &nalgebra::Unit::new_normalize(Vector3::new(1.0, 1.0, 0.0)),
+                0.5,
+            ),
+        );
+        let resolver = fixed_resolver(vec![(truck, earth(), truck_pose)]);
+        let rows = [
+            Row {
+                quat: UnitQuaternion::from_euler_angles(0.1, 0.2, 0.3),
+                ..Row::at(earth(), [7.0, -3.0, 2.0])
+            },
+            Row {
+                ns: 10,
+                quat: UnitQuaternion::from_euler_angles(-0.4, 0.0, 1.2),
+                ..Row::at(earth(), [-50.0, 0.5, 9.0])
+            },
+        ];
+
+        let there = run(&batch_of(&rows), truck, &resolver).unwrap();
+        let back = run(&there, earth(), &resolver).unwrap();
+
+        for (i, row) in rows.iter().enumerate() {
+            assert_pos(&back, i, row.pos);
+            assert!(output_quat(&back, i).angle_to(&row.quat) < 1e-12, "row {i}");
+        }
+    }
+
+    /// Checks the output estimate type: the worst of the row and every pose on both chains,
+    /// then derived (SIMULATED stays SIMULATED, anything else becomes ESTIMATED).
+    #[test]
+    fn test_estimate_type_is_the_worst_input_then_derived() {
+        use EstimateType::{ESTIMATED, MEASURED, SIMULATED};
+        let (measured_cam, simulated_cam, estimated_truck) =
+            (entity("cam"), entity("sim_cam"), entity("truck"));
+        let resolver = move |frame: PrescribedId, _: Epoch| {
+            let estimate = match frame {
+                f if f == measured_cam => MEASURED,
+                f if f == simulated_cam => SIMULATED,
+                f if f == estimated_truck => ESTIMATED,
+                _ => return Err("unknown".to_string()),
+            };
+            Ok(ResolvedFrame::new(earth(), Isometry3::identity(), estimate))
+        };
+
+        // (row estimate, row frame, target, expected output)
+        for (row_estimate, frame, target, expected) in [
+            (MEASURED, measured_cam, earth(), ESTIMATED),
+            (ESTIMATED, measured_cam, earth(), ESTIMATED),
+            (SIMULATED, measured_cam, earth(), SIMULATED),
+            (MEASURED, simulated_cam, earth(), SIMULATED),
+            (MEASURED, earth(), estimated_truck, ESTIMATED),
+            (MEASURED, earth(), simulated_cam, SIMULATED),
+            (MEASURED, measured_cam, estimated_truck, ESTIMATED),
+        ] {
+            let row = Row {
+                estimate: row_estimate,
+                ..Row::at(frame, [1.0, 0.0, 0.0])
+            };
+            let result = run(&batch_of(&[row]), target, &resolver).unwrap();
+            assert_eq!(
+                output_estimate(&result, 0),
+                expected,
+                "{row_estimate:?} row in {frame} → {target}"
+            );
+        }
+    }
+
+    /// Checks that rows already in the target frame keep their position, orientation and
+    /// estimate type, for astronomical and entity targets.
+    #[test]
+    fn test_rows_already_in_the_target_frame_pass_through() {
+        let truck = entity("truck");
+        let resolver = fixed_resolver(vec![(truck, earth(), pose([100.0, 0.0, 0.0], 45.0))]);
+        let turned = UnitQuaternion::from_euler_angles(0.0, 0.0, 0.7);
+
+        for target in [earth(), truck] {
+            let rows = [
+                Row {
+                    quat: turned,
+                    ..Row::at(target, [1.0, 2.0, 3.0])
+                },
+                Row {
+                    estimate: EstimateType::SIMULATED,
+                    ..Row::at(target, [4.0, 5.0, 6.0])
+                },
+            ];
+            let result = run(&batch_of(&rows), target, &resolver).unwrap();
+            assert_pos(&result, 0, [1.0, 2.0, 3.0]);
+            assert_pos(&result, 1, [4.0, 5.0, 6.0]);
+            assert!(output_quat(&result, 0).angle_to(&turned) < 1e-15);
+            assert_eq!(output_estimate(&result, 0), EstimateType::MEASURED);
+            assert_eq!(output_estimate(&result, 1), EstimateType::SIMULATED);
+        }
+    }
+
+    /// Checks that rows already in the target frame keep their covariances, with position
+    /// covariance rescaled to the target unit, and that transformed rows drop them.
+    #[test]
+    fn test_covariance_is_kept_on_passthrough_and_dropped_on_transform() {
+        let cam = entity("cam");
+        let resolver = fixed_resolver(vec![(cam, earth(), pose([1.0, 0.0, 0.0], 0.0))]);
+        let orientation = Some([0.1, 0.0, 0.0, 0.2, 0.0, 0.3]);
+        let rows = [
+            // In metres: 1, 4, 9 m² are 1e-6, 4e-6, 9e-6 km².
+            Row {
+                unit: LengthUnit::m,
+                position_covariance: Some([1.0, 0.0, 0.0, 4.0, 0.0, 9.0]),
+                orientation_covariance: orientation,
+                ..Row::at(earth(), [2000.0, 0.0, 0.0])
+            },
+            // Already km: copied exactly.
+            Row {
+                position_covariance: Some([0.25, 0.01, 0.0, 0.5, 0.0, 0.75]),
+                orientation_covariance: orientation,
+                ..Row::at(earth(), [3.0, 0.0, 0.0])
+            },
+            // No covariance: stays null.
+            Row::at(earth(), [4.0, 0.0, 0.0]),
+            // Transformed: dropped.
+            Row {
+                position_covariance: Some([1.0; 6]),
+                orientation_covariance: orientation,
+                ..Row::at(cam, [0.0; 3])
+            },
+        ];
+
+        let result = run(&batch_of(&rows), earth(), &resolver).unwrap();
+        let out = StsColumns::try_new(&result).unwrap();
+
+        let scaled = out.position_covariance_at(0).unwrap();
+        for (got, want) in scaled.iter().zip([1e-6, 0.0, 0.0, 4e-6, 0.0, 9e-6]) {
+            assert!((got - want).abs() < 1e-18, "{scaled:?}");
+        }
+        assert_eq!(out.orientation_covariance_at(0), orientation);
+        assert_eq!(
+            out.position_covariance_at(1),
+            Some([0.25, 0.01, 0.0, 0.5, 0.0, 0.75])
+        );
+        assert_eq!(out.orientation_covariance_at(1), orientation);
+        assert_eq!(out.position_covariance_at(2), None);
+        assert_eq!(out.orientation_covariance_at(2), None);
+        assert_eq!(out.position_covariance_at(3), None);
+        assert_eq!(out.orientation_covariance_at(3), None);
+    }
+
+    /// Checks that malformed requests fail as `InvalidInput`.
+    #[test]
+    fn test_malformed_requests_are_invalid_input() {
+        let cam = entity("cam");
+        let resolver = fixed_resolver(vec![(cam, earth(), Isometry3::identity())]);
+        let invalid = |result: Result<RecordBatch, TransformError>| {
+            matches!(result, Err(TransformError::InvalidInput(_)))
+        };
+        let in_earth = batch_of(&[Row::at(earth(), [1.0, 0.0, 0.0])]);
+        let in_cam = batch_of(&[Row::at(cam, [1.0, 0.0, 0.0])]);
+        let no_kernels = Almanac::default();
+
+        // An abstract id names no frame, as a target or as a row's frame.
+        assert!(invalid(run(&in_earth, source(), &resolver)));
+        assert!(invalid(run(
+            &batch_of(&[Row::at(source(), [0.0; 3])]),
+            earth(),
+            &resolver
+        )));
+        // An entity, as the target or as a row's frame, needs a resolver to place it.
+        assert!(invalid(transform_batch(
+            &in_earth,
+            cam,
+            &no_kernels,
+            LengthUnit::km,
+            None
+        )));
+        assert!(invalid(transform_batch(
+            &in_cam,
+            earth(),
+            &no_kernels,
+            LengthUnit::km,
+            None
+        )));
+    }
+
+    /// Checks that a resolver failure, on the row's side or the target's, fails as
+    /// `Unresolved` with the resolver's reason and the frame id in the message.
+    #[test]
+    fn test_resolver_failure_is_unresolved_and_keeps_its_reason() {
+        let (cam, truck) = (entity("cam"), entity("truck"));
+        let resolver = |frame: PrescribedId, _: Epoch| -> Result<ResolvedFrame, String> {
+            Err(format!("no pose for {frame} before the row"))
+        };
+
+        for (row_frame, target, missing) in [(cam, earth(), cam), (earth(), truck, truck)] {
+            let err = run(
+                &batch_of(&[Row::at(row_frame, [0.0; 3])]),
+                target,
+                &resolver,
+            )
+            .unwrap_err();
+            assert!(matches!(err, TransformError::Unresolved(_)), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("before the row"), "{msg}");
+            assert!(msg.contains(&missing.to_hyphenated()), "{msg}");
+        }
+    }
+
+    /// Checks that the resolver is only asked about entity frames, once per (frame, epoch).
+    #[test]
+    fn test_resolver_is_asked_about_entities_once_per_frame_and_epoch() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+        let (cam, truck) = (entity("cam"), entity("truck"));
+        let calls = RefCell::new(Vec::new());
+        let resolver = |frame: PrescribedId, at: Epoch| {
+            calls.borrow_mut().push((frame, epoch_to_parts(at)));
+            Ok(ResolvedFrame::new(
+                earth(),
+                Isometry3::identity(),
+                EstimateType::MEASURED,
+            ))
+        };
+        let rows = [
+            Row::at(cam, [1.0, 0.0, 0.0]),
+            Row::at(cam, [2.0, 0.0, 0.0]),
+            Row::at(earth(), [3.0, 0.0, 0.0]),
+            Row {
+                ns: 5,
+                ..Row::at(cam, [4.0, 0.0, 0.0])
+            },
+        ];
+
+        run(&batch_of(&rows), truck, &resolver).unwrap();
+
+        let calls = calls.into_inner();
+        let unique: HashSet<_> = calls.iter().copied().collect();
+        let expected: HashSet<_> = [(cam, 0), (truck, 0), (cam, 5), (truck, 5)]
+            .into_iter()
+            .map(|(frame, ns)| (frame, epoch_to_parts(tai_ns(ns))))
+            .collect();
+        assert_eq!(unique, expected);
+        assert_eq!(
+            calls.len(),
+            expected.len(),
+            "a (frame, epoch) was asked twice"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // normalize_batch_to_tai tests
     // -----------------------------------------------------------------------
 

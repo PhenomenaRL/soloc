@@ -689,6 +689,92 @@ mod tests {
         PrescribedId::abstract_source("test", name).expect("test source name should be valid")
     }
 
+    /// A top-level-layout batch with one row per entry: position covariance from the entry,
+    /// orientation covariance null.
+    fn batch_with_covariances(covariances: &[Option<[f64; 6]>]) -> RecordBatch {
+        let mut builder = SpaceTimestampBuilder::new(covariances.len());
+        for &covariance in covariances {
+            builder.append_spacetimestamp(
+                frame("Earth"),
+                LengthUnit::km,
+                TimeScaleCode::TAI,
+                source("s"),
+                EstimateType::MEASURED,
+                [0.0; 3],
+                [1.0, 0.0, 0.0, 0.0],
+                0,
+                0,
+                covariance,
+                None,
+            );
+        }
+        builder.flush()
+    }
+
+    /// Checks that the covariance accessors return values, and `None` for null entries.
+    #[test]
+    fn test_covariance_accessors_read_values_and_nulls() {
+        let c = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let batch = batch_with_covariances(&[Some(c), None]);
+        let cols = StsColumns::try_new(&batch).unwrap();
+
+        assert_eq!(cols.position_covariance_at(0), Some(c));
+        assert_eq!(cols.position_covariance_at(1), None);
+        assert_eq!(cols.orientation_covariance_at(0), None);
+    }
+
+    /// Checks that the covariance accessors read the right rows of a sliced batch.
+    #[test]
+    fn test_covariance_accessors_follow_a_slice() {
+        let rows = [Some([1.0; 6]), Some([2.0; 6]), None, Some([4.0; 6])];
+        let batch = batch_with_covariances(&rows).slice(1, 3);
+        let cols = StsColumns::try_new(&batch).unwrap();
+
+        assert_eq!(cols.position_covariance_at(0), Some([2.0; 6]));
+        assert_eq!(cols.position_covariance_at(1), None);
+        assert_eq!(cols.position_covariance_at(2), Some([4.0; 6]));
+    }
+
+    /// Checks that a batch without covariance columns reads as all `None`.
+    #[test]
+    fn test_missing_covariance_columns_read_as_null() {
+        let full = batch_with_covariances(&[Some([1.0; 6])]);
+        let keep: Vec<usize> = (0..full.num_columns())
+            .filter(|&i| {
+                let name = full.schema().field(i).name().clone();
+                name != POSITION_COVARIANCE_COLUMN && name != ORIENTATION_COVARIANCE_COLUMN
+            })
+            .collect();
+        let batch = full.project(&keep).unwrap();
+        let cols = StsColumns::try_new(&batch).unwrap();
+
+        assert_eq!(cols.position_covariance_at(0), None);
+        assert_eq!(cols.orientation_covariance_at(0), None);
+    }
+
+    /// Checks that a covariance column of the wrong type fails `StsColumns::try_new`.
+    #[test]
+    fn test_mistyped_covariance_column_is_an_error() {
+        let full = batch_with_covariances(&[None]);
+        let schema = full.schema();
+        let idx = schema.index_of(POSITION_COVARIANCE_COLUMN).unwrap();
+        let position = full
+            .column(schema.index_of(POSITION_COLUMN).unwrap())
+            .clone();
+        let mut fields = schema.fields().to_vec();
+        fields[idx] = Arc::new(Field::new(
+            POSITION_COVARIANCE_COLUMN,
+            position.data_type().clone(),
+            true,
+        ));
+        let mut columns = full.columns().to_vec();
+        columns[idx] = position; // a FixedSizeList of 3, not 6
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+        let err = StsColumns::try_new(&batch).unwrap_err();
+        assert!(err.contains(POSITION_COVARIANCE_COLUMN), "{err}");
+    }
+
     #[test]
     fn test_schema_type_definition() {
         let s = sts_schema();
