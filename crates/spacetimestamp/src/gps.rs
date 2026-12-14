@@ -106,7 +106,6 @@ mod tests {
         assert_eq!(z, 0.0);
     }
 
-    // EXTRA TESTS
     #[test]
     fn negative_height_at_equator() {
         let [x, y, z] = wgs84_to_ecef_m(0.0, -90.0, -100.0).unwrap();
