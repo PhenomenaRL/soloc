@@ -9,21 +9,20 @@
 //! ([`Ledger::set_memory_limit`]) the oldest segments are evicted, keeping each entity's
 //! latest row, so the ledger holds a rolling window of recent history.
 
-use arrow::array::{Array, ArrayData, BooleanBuilder, FixedSizeBinaryArray, UInt64Array};
+use arrow::array::{Array, BooleanBuilder};
 use arrow::datatypes::{Field, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use hifitime::{Duration, Epoch};
-use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion};
-use std::collections::HashMap;
+use nalgebra::Isometry3;
 use std::path::{Path, PathBuf};
 
 use anise::prelude::Almanac;
-use spacetimestamp::ephemeris::{epoch_from_parts, j2000_tai};
+use spacetimestamp::ephemeris::j2000_tai;
 use spacetimestamp::identity::{
-    ID_COLUMN, IdMap, IdSet, NameRegistry, PrescribedId, as_id_column, id_at, registry_schema,
+    ID_COLUMN, IdMap, IdSet, NameRegistry, PrescribedId, id_at, registry_schema,
 };
 use spacetimestamp::ipc;
-use spacetimestamp::query::{SpatiotemporalFilter, apply_boolean_mask, filter_batch};
+use spacetimestamp::query::{SpatiotemporalFilter, apply_boolean_mask};
 use spacetimestamp::schema::StsColumns;
 use spacetimestamp::topology::TransformTree;
 use spacetimestamp::transforms::{
@@ -32,16 +31,11 @@ use spacetimestamp::transforms::{
 use spacetimestamp::validation::{
     validate_id_schema, validate_spacetimestamp_batch, validate_sts_schema,
 };
-use spacetimestamp::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
+use spacetimestamp::vocabulary::{EstimateType, LengthUnit};
 
 use spacetimestamp::schemas::SpaceTimestampSchema;
 
-/// Seal the unsealed tail into one segment when it holds more batches than this, to keep
-/// query latency bounded.
-///
-/// Benchmarks show ~11 µs fixed overhead per batch. At 50 batches of ≥1000 rows each,
-/// time-filter queries stay under ~1 ms. Beyond this threshold, merging pays off.
-const SEGMENT_THRESHOLD: usize = 50;
+use crate::table::{PoseColumns, Segment, Table, id_column_of};
 
 /// The largest segment the ledger holds with no memory limit: the tail seals when it holds
 /// more bytes than this, so a few large appends still produce bounded segments. Under a limit
@@ -71,18 +65,8 @@ const CURRENT_STATE_WINDOW_NS: u64 = 3_600 * 1_000_000_000; // 1 hour
 /// ```
 #[derive(Debug)]
 pub struct Ledger {
-    /// The Arrow schema this ledger was created with. Stored so it is always
-    /// available even when the ledger is empty (no batches yet).
-    schema: SchemaRef,
-    /// Rows kept past eviction because each is still its entity's latest. First in
-    /// iteration order (see [`Ledger::all_segments`]).
-    pinned: Option<Segment>,
-    /// Sealed segments, oldest first. A sealed segment is never copied again.
-    segments: Vec<Segment>,
-    /// One segment per append since the last seal, oldest first.
-    tail: Vec<Segment>,
-    /// Sum of [`Segment::bytes`] over `pinned`, `segments` and `tail`.
-    resident_bytes: usize,
+    /// The stored rows.
+    table: Table,
     /// Byte budget for `resident_bytes`, enforced by eviction. `None` keeps every row.
     memory_limit: Option<usize>,
     /// Set once the over-budget warning has been logged, so it is not repeated on every
@@ -95,140 +79,6 @@ pub struct Ledger {
     latest_pose: IdMap<LatestPose>,
     /// Display names for the ids this ledger has been told about.
     names: NameRegistry,
-}
-
-/// One immutable stored batch, with its epoch range and size measured once.
-#[derive(Debug)]
-struct Segment {
-    batch: RecordBatch,
-    /// Earliest row epoch, as an offset from J2000 TAI. For an empty batch it is greater than
-    /// `max_epoch`, so every range check skips it.
-    min_epoch: Duration,
-    /// Latest row epoch, as an offset from J2000 TAI.
-    max_epoch: Duration,
-    /// Each entity's row numbers, sorted by (epoch, row). See [`build_index`].
-    index: IdMap<Vec<u32>>,
-    /// [`allocated_bytes`] of `batch`, plus the index's [`index_bytes`].
-    bytes: usize,
-}
-
-impl Segment {
-    /// Measures and indexes `batch`. Epochs honour each row's `timescale_id`, so the range is
-    /// right even for a loaded batch that was never normalised to TAI.
-    fn new(batch: RecordBatch) -> Result<Self, String> {
-        let (mut min_epoch, mut max_epoch) = (Duration::MAX, Duration::MIN);
-        let sts = StsColumns::try_new(&batch)?;
-        for row in 0..batch.num_rows() {
-            let (centuries, nanos) = sts.epoch_parts_at(row);
-            let epoch = match sts.timescale_at(row)? {
-                TimeScaleCode::TAI => Duration::from_parts(centuries, nanos),
-                ts => epoch_from_parts(centuries, nanos, ts.into()) - j2000_tai(),
-            };
-            min_epoch = min_epoch.min(epoch);
-            max_epoch = max_epoch.max(epoch);
-        }
-        let index = build_index(&batch);
-        let bytes = allocated_bytes(&batch) + index_bytes(&index);
-        Ok(Self {
-            batch,
-            min_epoch,
-            max_epoch,
-            index,
-            bytes,
-        })
-    }
-
-    /// Whether any row may fall in the inclusive range `[start, end]`.
-    fn overlaps(&self, start: Duration, end: Duration) -> bool {
-        self.min_epoch <= end && self.max_epoch >= start
-    }
-}
-
-/// Each entity's row numbers in `batch`, sorted by (epoch, row). Rows whose id does not decode
-/// are left out, and a batch without a readable id column gets an empty index.
-fn build_index(batch: &RecordBatch) -> IdMap<Vec<u32>> {
-    let mut index: IdMap<Vec<u32>> = IdMap::default();
-    let Some(cols) = PoseColumns::try_new(batch) else {
-        return index;
-    };
-    for row in 0..batch.num_rows() {
-        if let Some(id) = cols.id_at(row) {
-            index.entry(id).or_default().push(row as u32);
-        }
-    }
-    for rows in index.values_mut() {
-        // Stable, so equal epochs stay in row order.
-        rows.sort_by_key(|&r| cols.epoch_at(r as usize));
-    }
-    index
-}
-
-/// Estimated heap bytes of an index: each map slot (id, `Vec` header, control byte) plus the
-/// row numbers.
-fn index_bytes(index: &IdMap<Vec<u32>>) -> usize {
-    let slot = size_of::<PrescribedId>() + size_of::<Vec<u32>>() + 1;
-    let rows: usize = index
-        .values()
-        .map(|r| r.capacity() * size_of::<u32>())
-        .sum();
-    index.capacity() * slot + rows
-}
-
-/// Every allocation `batch`'s buffers live in: its start address → its capacity in bytes.
-fn allocations(batch: &RecordBatch) -> HashMap<*const u8, usize> {
-    let mut found = HashMap::new();
-    let mut pending: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
-    while let Some(data) = pending.pop() {
-        let nulls = data.nulls().map(|n| n.buffer());
-        for buffer in data.buffers().iter().chain(nulls) {
-            found.insert(buffer.data_ptr().as_ptr().cast_const(), buffer.capacity());
-        }
-        pending.extend(data.child_data().iter().cloned());
-    }
-    found
-}
-
-/// Bytes held by `batch`'s buffers, counting each underlying allocation once.
-///
-/// Arrow's `get_array_memory_size` charges a shared allocation to every array that slices
-/// it. A batch decoded from IPC or Flight keeps all its arrays in one message body, so that
-/// count comes out many times what the batch actually holds.
-fn allocated_bytes(batch: &RecordBatch) -> usize {
-    allocations(batch).values().sum()
-}
-
-/// Whether `bytes` is close enough to `target` to leave unsplit: at most an eighth over.
-///
-/// The slack stops a chunk that was cut to size from being split again when it is
-/// re-measured a few bytes larger (buffer padding, or the IPC body it is reloaded into).
-fn within_target(bytes: usize, target: usize) -> bool {
-    bytes <= target + target / 8
-}
-
-/// `batch` as segments of about `max_bytes` each: one uncopied segment when it is
-/// [`within_target`], else row-range chunks in order, cut to `max_bytes`. A chunk can exceed
-/// its share by its buffers' 64-byte alignment padding.
-///
-/// Each chunk is copied into its own buffers, so evicting one frees its memory. A zero-copy
-/// slice would keep the whole original allocation alive, and so would a single-input
-/// `concat`, which arrow returns as a slice.
-fn split_oversized(batch: &RecordBatch, max_bytes: usize) -> Result<Vec<Segment>, String> {
-    let (bytes, rows) = (allocated_bytes(batch), batch.num_rows());
-    if within_target(bytes, max_bytes) || rows < 2 {
-        return Ok(vec![Segment::new(batch.clone())?]);
-    }
-    // Rounded down, so a chunk's share of the bytes stays within `max_bytes`.
-    let chunk_rows = (rows * max_bytes / bytes).max(1);
-    (0..rows)
-        .step_by(chunk_rows)
-        .map(|start| {
-            let end = (start + chunk_rows).min(rows) as u64;
-            let indices = UInt64Array::from_iter_values(start as u64..end);
-            let chunk = arrow::compute::take_record_batch(batch, &indices)
-                .map_err(|e| format!("failed to split a batch: {e}"))?;
-            Segment::new(chunk)
-        })
-        .collect()
 }
 
 /// One entity's pose relative to its parent frame, as stored in a single row.
@@ -253,15 +103,16 @@ pub struct ParentPose {
 /// full scan. `epoch` is the highest epoch *ever ingested* for the entity, which is what
 /// makes the fast path sound: a query at or after `epoch` cannot have a newer row to find.
 #[derive(Debug, Clone)]
-struct LatestPose {
+pub(crate) struct LatestPose {
     /// The pose itself, normalised to kilometres.
     pose: ParentPose,
     /// Offset from the J2000 TAI epoch.
-    epoch: Duration,
+    pub(crate) epoch: Duration,
 }
 
 impl Ledger {
-    /// Creates an empty ledger from `schema`, validated by [`Ledger::validate_schema`].
+    /// Creates an empty ledger from `schema`, which needs a `"spacetimestamp"` struct with all
+    /// required STS fields and a valid [`ID_COLUMN`].
     pub fn new(schema: &SchemaRef) -> Result<Self, String> {
         Self::validate_schema(schema)?;
         Ok(Self::from_parts(schema.clone()))
@@ -284,7 +135,7 @@ impl Ledger {
 
     /// Returns the Arrow schema this ledger was created with.
     pub fn schema(&self) -> &SchemaRef {
-        &self.schema
+        &self.table.schema
     }
 
     /// Returns this ledger's display-name registry.
@@ -330,7 +181,7 @@ impl Ledger {
     /// Rows in other timescales (UTC, GPS, TDB, …) are converted to TAI-relative
     /// `(duration_centuries, duration_ns)`. After this call all stored data is TAI.
     pub fn append(&mut self, batch: RecordBatch) -> Result<(), String> {
-        let batch = conform_to_schema(batch, &self.schema)?;
+        let batch = conform_to_schema(batch, &self.table.schema)?;
         validate_spacetimestamp_batch(&batch)?;
         // Measured before anything is mutated, so a failure here leaves the ledger unchanged.
         let segment = Segment::new(normalize_batch_to_tai(&batch)?)?;
@@ -362,25 +213,12 @@ impl Ledger {
 
     /// Every stored segment in insertion order: pinned, then sealed, then tail.
     fn all_segments(&self) -> impl Iterator<Item = &Segment> {
-        self.pinned.iter().chain(&self.segments).chain(&self.tail)
+        self.table.all_segments()
     }
 
     /// Every stored batch, in the order of [`Ledger::all_segments`].
     fn all_batches(&self) -> impl Iterator<Item = &RecordBatch> {
-        self.all_segments().map(|s| &s.batch)
-    }
-
-    /// The stored batches that may hold rows passing `filter`'s time range.
-    fn batches_for<'a>(
-        &'a self,
-        filter: &SpatiotemporalFilter,
-    ) -> impl Iterator<Item = &'a RecordBatch> + 'a {
-        let range = filter
-            .time_range
-            .map(|(start, end)| (start - j2000_tai(), end - j2000_tai()));
-        self.all_segments()
-            .filter(move |s| range.is_none_or(|(start, end)| s.overlaps(start, end)))
-            .map(|s| &s.batch)
+        self.table.all_batches()
     }
 
     /// Drops the pose cache, forcing [`Ledger::resolve_frame_at`] down its indexed path.
@@ -422,9 +260,8 @@ impl Ledger {
     /// Adds `segment` to the tail, seals the tail if it has grown past a threshold, then
     /// evicts down to the memory limit.
     fn push_segment(&mut self, segment: Segment) {
-        self.resident_bytes += segment.bytes;
-        self.tail.push(segment);
-        self.seal_tail_if_needed();
+        let target = self.segment_target();
+        self.table.push(segment, target);
         self.enforce_memory_limit();
     }
 
@@ -446,7 +283,8 @@ impl Ledger {
     pub fn set_memory_limit(&mut self, limit: Option<usize>) -> Result<(), String> {
         self.memory_limit = limit;
         self.over_budget_warned = false;
-        self.split_sealed_segments();
+        let target = self.segment_target();
+        self.table.split_sealed_segments(target);
         self.enforce_memory_limit();
         Ok(())
     }
@@ -459,45 +297,21 @@ impl Ledger {
         })
     }
 
-    /// Splits every sealed segment not [`within_target`] of [`Ledger::segment_target`], in
-    /// place and in order. A segment that fails to split is kept whole (with one warning), so the ledger
-    /// is never left part-way.
-    fn split_sealed_segments(&mut self) {
-        let target = self.segment_target();
-        for segment in std::mem::take(&mut self.segments) {
-            if within_target(segment.bytes, target) {
-                self.segments.push(segment);
-                continue;
-            }
-            match split_oversized(&segment.batch, target) {
-                Ok(chunks) => {
-                    let chunk_bytes: usize = chunks.iter().map(|c| c.bytes).sum();
-                    self.resident_bytes = self.resident_bytes - segment.bytes + chunk_bytes;
-                    self.segments.extend(chunks);
-                }
-                Err(e) => {
-                    log::warn!("ledger kept a {}-byte segment whole: {e}", segment.bytes);
-                    self.segments.push(segment);
-                }
-            }
-        }
-    }
-
     /// Evicts sealed segments until within the memory limit, then trims the topology log.
     fn enforce_memory_limit(&mut self) {
         let Some(limit) = self.memory_limit else {
             return;
         };
         let mut evicted = false;
-        while self.resident_bytes > limit {
-            let stopped = match self.evict_oldest_segment() {
+        while self.resident_bytes() > limit {
+            let stopped = match self.table.evict_oldest_segment(&self.latest_pose) {
                 Ok(true) => {
                     evicted = true;
                     continue;
                 }
                 Ok(false) => format!(
                     "only pinned rows and the unsealed tail remain ({} bytes)",
-                    self.resident_bytes
+                    self.resident_bytes()
                 ),
                 Err(e) => format!("eviction failed: {e}"),
             };
@@ -507,7 +321,7 @@ impl Ledger {
             }
             break;
         }
-        if self.resident_bytes <= limit {
+        if self.resident_bytes() <= limit {
             self.over_budget_warned = false;
         }
         if evicted && let Some(start) = self.window_start() {
@@ -515,94 +329,9 @@ impl Ledger {
         }
     }
 
-    /// Evicts the sealed segment with the oldest `max_epoch`, first moving its rows that are
-    /// still their entity's latest into `pinned`. Returns `false` if there is no sealed
-    /// segment. On error nothing has changed.
-    fn evict_oldest_segment(&mut self) -> Result<bool, String> {
-        let Some(idx) = (0..self.segments.len()).min_by_key(|&i| self.segments[i].max_epoch) else {
-            return Ok(false);
-        };
-
-        // Build the new pinned set before touching anything. Re-filtering the old pinned
-        // rows drops those a later row has since superseded.
-        let survivors = self.still_latest(&self.segments[idx].batch)?;
-        let pinned = match &self.pinned {
-            Some(old) => {
-                let merged = arrow::compute::concat_batches(&self.schema, [&old.batch, &survivors])
-                    .map_err(|e| format!("failed to merge pinned rows: {e}"))?;
-                self.still_latest(&merged)?
-            }
-            None => survivors,
-        };
-        let pinned = match pinned.num_rows() {
-            0 => None,
-            _ => Some(Segment::new(pinned)?),
-        };
-
-        let victim = self.segments.remove(idx);
-        self.resident_bytes -= victim.bytes;
-        if let Some(old) = self.pinned.take() {
-            self.resident_bytes -= old.bytes;
-        }
-        if let Some(new) = &pinned {
-            self.resident_bytes += new.bytes;
-        }
-        self.pinned = pinned;
-        Ok(true)
-    }
-
-    /// The rows of `batch` still at their entity's latest epoch, which eviction must keep.
-    ///
-    /// Every row at that epoch is kept, not just one, so `current_state`'s priority rule
-    /// still sees every candidate.
-    fn still_latest(&self, batch: &RecordBatch) -> Result<RecordBatch, String> {
-        let Some(cols) = PoseColumns::try_new(batch) else {
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
-        };
-        let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            let latest = cols.id_at(row).and_then(|id| self.latest_pose.get(&id));
-            mask.append_value(latest.is_some_and(|p| cols.epoch_at(row) == p.epoch));
-        }
-        apply_boolean_mask(batch, &mask.finish())
-    }
-
     /// The epoch the ledger holds in full from: the oldest row outside `pinned`.
     fn window_start(&self) -> Option<Duration> {
-        self.segments
-            .iter()
-            .chain(&self.tail)
-            .filter(|s| s.batch.num_rows() > 0)
-            .map(|s| s.min_epoch)
-            .min()
-    }
-
-    /// Seals the tail once it holds more than [`SEGMENT_THRESHOLD`] batches or
-    /// [`Ledger::segment_target`] bytes: concatenated into one batch (a lone append is used
-    /// as it is), then split down to the segment target.
-    ///
-    /// Only the tail is copied, never an older segment, so total copy work is linear in the
-    /// rows ingested and the extra memory a seal needs is one segment. If the copy fails
-    /// (OOM), the tail stays unsealed and the ledger is otherwise unchanged.
-    fn seal_tail_if_needed(&mut self) {
-        let target = self.segment_target();
-        let tail_bytes: usize = self.tail.iter().map(|s| s.bytes).sum();
-        if self.tail.len() <= SEGMENT_THRESHOLD && tail_bytes <= target {
-            return;
-        }
-        let merged = match self.tail.as_slice() {
-            [only] => Ok(only.batch.clone()),
-            tail => arrow::compute::concat_batches(&self.schema, tail.iter().map(|s| &s.batch))
-                .map_err(|e| e.to_string()),
-        };
-        let sealed = merged.and_then(|batch| split_oversized(&batch, target));
-        let Ok(sealed) = sealed else {
-            return;
-        };
-        let sealed_bytes: usize = sealed.iter().map(|s| s.bytes).sum();
-        self.resident_bytes = self.resident_bytes - tail_bytes + sealed_bytes;
-        self.tail.clear();
-        self.segments.extend(sealed);
+        self.table.window_start()
     }
 
     /// Returns `true` if `entity_id` has a place in this ledger's topology, i.e. some
@@ -624,7 +353,7 @@ impl Ledger {
     /// Bytes held by the stored batches, each underlying allocation counted once. This is
     /// what the memory limit bounds; the process uses more (see [`Ledger::set_memory_limit`]).
     pub fn resident_bytes(&self) -> usize {
-        self.resident_bytes
+        self.table.resident_bytes
     }
 
     /// Filters all batches and returns the matching rows as a single concatenated
@@ -639,22 +368,7 @@ impl Ledger {
         if self.is_empty() {
             return Err("Ledger is empty".to_string());
         }
-
-        let mut kept: Vec<RecordBatch> = Vec::new();
-
-        for batch in self.batches_for(filter) {
-            let filtered = filter_batch(batch, filter)?;
-            if filtered.num_rows() > 0 {
-                kept.push(filtered);
-            }
-        }
-
-        if kept.is_empty() {
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
-        }
-
-        arrow::compute::concat_batches(&self.schema, &kept)
-            .map_err(|e| format!("Failed to concatenate filtered batches: {e}"))
+        self.table.query(filter)
     }
 
     /// Lazily yields filtered batches one at a time without concatenation.
@@ -666,8 +380,7 @@ impl Ledger {
         &'a self,
         filter: &'a SpatiotemporalFilter,
     ) -> impl Iterator<Item = Result<RecordBatch, String>> + 'a {
-        self.batches_for(filter)
-            .map(move |batch| filter_batch(batch, filter))
+        self.table.stream_query(filter)
     }
 
     /// Returns the most recent batch in the ledger, optionally filtered to specific entity IDs.
@@ -871,7 +584,7 @@ impl Ledger {
             );
         }
 
-        ipc::write_file(path, &self.batches_for_ipc(), &self.schema)?;
+        ipc::write_file(path, &self.batches_for_ipc(), &self.table.schema)?;
 
         let names_path = names_sibling_path(path);
         std::fs::write(&names_path, self.names_to_ipc_bytes()?).map_err(|e| {
@@ -893,7 +606,7 @@ impl Ledger {
     /// `soloc-server` can call [`Ledger::load_schema_ipc`] at startup and be ready to
     /// accept data without any prior knowledge of the schema at the call-site.
     pub fn save_schema_ipc(&self, path: &Path) -> Result<(), String> {
-        ipc::write_file(path, &[], &self.schema)
+        ipc::write_file(path, &[], &self.table.schema)
     }
 
     /// Reads the Arrow schema from an IPC file and returns an empty [`Ledger`] configured
@@ -911,7 +624,7 @@ impl Ledger {
     /// Useful for transmitting a schema over the network or embedding it in another format
     /// without writing a temporary file.
     pub fn schema_to_ipc_bytes(&self) -> Result<Vec<u8>, String> {
-        ipc::write_bytes(&[], &self.schema)
+        ipc::write_bytes(&[], &self.table.schema)
     }
 
     /// Deserializes a schema from an in-memory Arrow IPC buffer and returns an empty
@@ -923,10 +636,7 @@ impl Ledger {
     /// Returns the maximum stored timestamp as a J2000-relative [`Duration`], or `None`
     /// if the ledger holds no rows.
     fn latest_stored_duration(&self) -> Option<Duration> {
-        self.all_segments()
-            .filter(|s| s.batch.num_rows() > 0)
-            .map(|s| s.max_epoch)
-            .max()
+        self.table.latest_stored_duration()
     }
 
     /// Returns the single best pose per entity across the entire ledger.
@@ -956,67 +666,7 @@ impl Ledger {
                 .map(|latest| latest - Duration::from_parts(0, CURRENT_STATE_WINDOW_NS)),
         };
         let id_filter_set: Option<IdSet> = id_filter.map(|ids| ids.iter().copied().collect());
-
-        // id → (epoch_dur, priority, batch_idx, row_idx)
-        let mut best: IdMap<(Duration, u8, usize, usize)> = IdMap::default();
-
-        let batches: Vec<&RecordBatch> = self.all_batches().collect();
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            let Some(cols) = PoseColumns::try_new(batch) else {
-                continue;
-            };
-
-            for row in 0..batch.num_rows() {
-                // A row whose id will not decode cannot be grouped with anything.
-                let Some(id) = cols.id_at(row) else {
-                    continue;
-                };
-
-                if let Some(ref filter) = id_filter_set
-                    && !filter.contains(&id)
-                {
-                    continue;
-                }
-
-                let dur = cols.epoch_at(row);
-
-                if let Some(c) = cutoff
-                    && dur < c
-                {
-                    continue;
-                }
-
-                let priority = cols.sts.estimate_at(row)?.priority();
-
-                let update = match best.get(&id) {
-                    None => true,
-                    Some(&(best_dur, best_pri, _, _)) => {
-                        dur > best_dur || (dur == best_dur && priority < best_pri)
-                    }
-                };
-
-                if update {
-                    best.insert(id, (dur, priority, batch_idx, row));
-                }
-            }
-        }
-
-        if best.is_empty() {
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
-        }
-
-        let mut rows: Vec<RecordBatch> = Vec::with_capacity(best.len());
-        for (_, _, batch_idx, row_idx) in best.values() {
-            let batch = batches[*batch_idx];
-            let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
-            for i in 0..batch.num_rows() {
-                mask.append_value(i == *row_idx);
-            }
-            rows.push(apply_boolean_mask(batch, &mask.finish())?);
-        }
-
-        arrow::compute::concat_batches(&self.schema, &rows)
-            .map_err(|e| format!("failed to concatenate current_state rows: {e}"))
+        self.table.current_state(id_filter_set.as_ref(), cutoff)
     }
 
     /// Loads a ledger from an Arrow IPC file previously saved with [`Ledger::save_ipc`].
@@ -1048,7 +698,7 @@ impl Ledger {
                     .to_string(),
             );
         }
-        ipc::write_bytes(&self.batches_for_ipc(), &self.schema)
+        ipc::write_bytes(&self.batches_for_ipc(), &self.table.schema)
     }
 
     /// Deserializes a ledger from an in-memory Arrow IPC buffer.
@@ -1062,11 +712,7 @@ impl Ledger {
     /// Assembles an empty ledger without validating `schema`.
     fn from_parts(schema: SchemaRef) -> Self {
         Self {
-            schema,
-            pinned: None,
-            segments: Vec::new(),
-            tail: Vec::new(),
-            resident_bytes: 0,
+            table: Table::new(schema),
             memory_limit: None,
             over_budget_warned: false,
             transform_tree: TransformTree::new(),
@@ -1080,7 +726,7 @@ impl Ledger {
     /// Each batch becomes a sealed segment as it stands, in saved order: nothing is copied,
     /// and all of it can be evicted. A loaded ledger has no memory limit yet; setting one
     /// splits any oversized segment (see [`Ledger::set_memory_limit`]). A file this ledger
-    /// wrote holds at most [`SEGMENT_THRESHOLD`] small batches (its old tail), so the segment
+    /// wrote holds at most [`SEGMENT_THRESHOLD`](crate::table::SEGMENT_THRESHOLD) small batches (its old tail), so the segment
     /// count stays bounded.
     fn from_loaded(
         schema: SchemaRef,
@@ -1094,8 +740,8 @@ impl Ledger {
         let mut ledger = Self::from_parts(schema);
         for batch in batches {
             let segment = Segment::new(batch)?;
-            ledger.resident_bytes += segment.bytes;
-            ledger.segments.push(segment);
+            ledger.table.resident_bytes += segment.bytes;
+            ledger.table.segments.push(segment);
         }
         ledger.rebuild_derived_state()?;
         Ok(ledger)
@@ -1167,62 +813,6 @@ fn same_but_metadata(a: &Field, b: &Field) -> bool {
         }
 }
 
-/// Type-checks an id column and rejects one carrying nulls, or `None` to skip the batch.
-fn id_column_of<'a>(arr: &'a dyn Array, name: &str) -> Option<&'a FixedSizeBinaryArray> {
-    let col = as_id_column(arr, name).ok()?;
-    (col.null_count() == 0).then_some(col)
-}
-
-/// The identity and pose columns of one batch.
-///
-/// Shared by [`build_index`], [`Ledger::resolve_frame_at`], [`Ledger::update_pose_cache`] and
-/// [`Ledger::current_state`]
-/// so they can never drift in how they read a row. Every accessor is indexed by row number.
-struct PoseColumns<'a> {
-    ids: &'a FixedSizeBinaryArray,
-    sts: StsColumns<'a>,
-}
-
-impl<'a> PoseColumns<'a> {
-    /// Locates every column needed to read a pose, or `None` if any is absent or has an
-    /// unexpected type
-    fn try_new(batch: &'a RecordBatch) -> Option<Self> {
-        Some(Self {
-            ids: id_column_of(batch.column_by_name(ID_COLUMN)?, ID_COLUMN)?,
-            sts: StsColumns::try_new(batch).ok()?,
-        })
-    }
-
-    /// The entity id at `row`, or `None` if those 16 bytes are not a valid id.
-    fn id_at(&self, row: usize) -> Option<PrescribedId> {
-        id_at(self.ids, row).ok()
-    }
-
-    /// The timestamp at `row`, as an offset from the J2000 TAI epoch.
-    fn epoch_at(&self, row: usize) -> Duration {
-        let (centuries, nanos) = self.sts.epoch_parts_at(row);
-        Duration::from_parts(centuries, nanos)
-    }
-
-    /// The pose at `row`, with the translation converted to km, or `None` if any of its
-    /// fields fails to decode.
-    fn pose_at(&self, row: usize) -> Option<ParentPose> {
-        let unit = self.sts.units_at(row).ok()?;
-
-        let [px, py, pz] = self.sts.position_at(row);
-        let translation = Translation3::new(unit.to_km(px), unit.to_km(py), unit.to_km(pz));
-
-        let [qw, qx, qy, qz] = self.sts.quaternion_at(row);
-        let rotation = UnitQuaternion::from_quaternion(Quaternion::new(qw, qx, qy, qz));
-
-        Some(ParentPose {
-            parent: self.sts.frame_at(row).ok()?,
-            iso_km: Isometry3::from_parts(translation, rotation),
-            estimate: self.sts.estimate_at(row).ok()?,
-        })
-    }
-}
-
 /// Whether any `frame_id` in `batch` names another entity rather than an astronomical frame.
 pub fn batch_references_entity_frames(batch: &RecordBatch) -> bool {
     let Ok(sts) = StsColumns::try_new(batch) else {
@@ -1234,11 +824,15 @@ pub fn batch_references_entity_frames(batch: &RecordBatch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{StringArray, StructArray, UInt8Array, UInt64Array};
+    use crate::table::{
+        SEGMENT_THRESHOLD, allocated_bytes, allocations, index_bytes, split_oversized,
+        within_target,
+    };
+    use arrow::array::{FixedSizeBinaryArray, StringArray, StructArray, UInt8Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use hifitime::Duration;
     use spacetimestamp::ephemeris::j2000_tai;
-    use spacetimestamp::query::SpatiotemporalFilter;
+    use spacetimestamp::query::{SpatiotemporalFilter, filter_batch};
     use spacetimestamp::schema::STS_COLUMN;
     use spacetimestamp::schema::{SpaceTimestampBuilder, sts_schema};
     use spacetimestamp::vocabulary::{EstimateType, TimeScaleCode, Vocabulary};
@@ -1396,7 +990,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(ledger.len(), 1);
-        assert_eq!((ledger.segments.len(), ledger.tail.len()), (1, 0));
+        assert_eq!(
+            (ledger.table.segments.len(), ledger.table.tail.len()),
+            (1, 0)
+        );
     }
 
     /// The column of `segment` as a bare address, to tell whether it was copied.
@@ -1413,15 +1010,15 @@ mod tests {
         for i in 0..n {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
         }
-        let first = column_addr(&ledger.segments[0]);
+        let first = column_addr(&ledger.table.segments[0]);
 
         for i in n..2 * n {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
         }
-        assert_eq!(ledger.segments.len(), 2);
-        assert_eq!(column_addr(&ledger.segments[0]), first);
-        assert_eq!(ledger.segments[0].batch.num_rows(), n);
-        assert_eq!(ledger.segments[1].batch.num_rows(), n);
+        assert_eq!(ledger.table.segments.len(), 2);
+        assert_eq!(column_addr(&ledger.table.segments[0]), first);
+        assert_eq!(ledger.table.segments[0].batch.num_rows(), n);
+        assert_eq!(ledger.table.segments[1].batch.num_rows(), n);
     }
 
     /// Bytes held by every stored batch and its index.
@@ -1456,7 +1053,7 @@ mod tests {
                 .append(make_batch([0.0; 3], 1000 + i as u64))
                 .unwrap();
         }
-        let sealed = &ledger.segments[0];
+        let sealed = &ledger.table.segments[0];
         assert_eq!(sealed.min_epoch, Duration::from_parts(0, 1000));
         assert_eq!(
             sealed.max_epoch,
@@ -1480,12 +1077,15 @@ mod tests {
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
                 .unwrap();
         }
-        assert_eq!((ledger.segments.len(), ledger.tail.len()), (2, 3));
+        assert_eq!(
+            (ledger.table.segments.len(), ledger.table.tail.len()),
+            (2, 3)
+        );
 
         let at = |ns: usize| j2000() + Duration::from_parts(0, ns as u64);
         let filter = SpatiotemporalFilter::new().with_time_range(at(n + 5), at(n + 9));
         assert_eq!(
-            ledger.batches_for(&filter).count(),
+            ledger.table.batches_for(&filter).count(),
             1,
             "only the second segment overlaps"
         );
@@ -1599,7 +1199,7 @@ mod tests {
                 ))
                 .unwrap();
         }
-        assert_eq!(ledger.segments.len(), 1, "a seal has happened");
+        assert_eq!(ledger.table.segments.len(), 1, "a seal has happened");
 
         let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
 
@@ -1749,7 +1349,7 @@ mod tests {
         let mut source = make_entity_ledger();
         source.append(timeline(1000)).unwrap();
         let mut ledger = Ledger::load_ipc_from_bytes(&source.save_ipc_to_bytes().unwrap()).unwrap();
-        assert_eq!(ledger.segments.len(), 1);
+        assert_eq!(ledger.table.segments.len(), 1);
 
         let limit = ledger.resident_bytes() / 2;
         ledger.set_memory_limit(Some(limit)).unwrap();
@@ -1758,6 +1358,7 @@ mod tests {
         let target = limit / SEGMENTS_PER_LIMIT;
         assert!(
             ledger
+                .table
                 .segments
                 .iter()
                 .all(|s| within_target(s.bytes, target))
@@ -1855,7 +1456,11 @@ mod tests {
             ledger.window_start().unwrap() > Duration::from_parts(0, 0),
             "the t0 segment must have been evicted"
         );
-        let pinned = ledger.pinned.as_ref().expect("the beacon row is pinned");
+        let pinned = ledger
+            .table
+            .pinned
+            .as_ref()
+            .expect("the beacon row is pinned");
         assert_eq!(pinned.batch.num_rows(), 1);
 
         let state = ledger.current_state(None, Some(j2000())).unwrap();
@@ -1947,10 +1552,10 @@ mod tests {
                 .append(entity_rows(&[(a, earth, t as f64)], t))
                 .unwrap();
         }
-        assert!(ledger.segments.is_empty());
+        assert!(ledger.table.segments.is_empty());
         assert!(ledger.resident_bytes() > 1);
         // Each of the three seals pinned `a`'s latest row; the two superseded ones are gone.
-        let pinned = ledger.pinned.as_ref().unwrap();
+        let pinned = ledger.table.pinned.as_ref().unwrap();
         assert_eq!(pinned.batch.num_rows(), 1);
         assert_eq!(
             pinned.max_epoch,
@@ -3542,7 +3147,7 @@ mod tests {
                 .append(entity_rows(&[(a, earth, t as f64)], t))
                 .unwrap();
         }
-        assert!(!sealed.segments.is_empty());
+        assert!(!sealed.table.segments.is_empty());
         sealed.clear_pose_cache();
         for ns in [0, 7, SEGMENT_THRESHOLD as u64 + 3, steps - 2] {
             assert_eq!(x_at(&sealed, a, ns), Some(ns as f64), "sealed, at {ns}");
