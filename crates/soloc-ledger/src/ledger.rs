@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anise::prelude::Almanac;
 use spacetimestamp::ephemeris::{epoch_from_parts, j2000_tai};
 use spacetimestamp::identity::{
-    IdMap, IdSet, NameRegistry, PrescribedId, as_id_column, id_at, id_type, registry_schema,
+    ID_COLUMN, IdMap, IdSet, NameRegistry, PrescribedId, as_id_column, id_at, registry_schema,
 };
 use spacetimestamp::ipc;
 use spacetimestamp::query::{SpatiotemporalFilter, apply_boolean_mask, filter_batch};
@@ -29,7 +29,9 @@ use spacetimestamp::topology::TransformTree;
 use spacetimestamp::transforms::{
     ResolvedFrame, TransformError, normalize_batch_to_tai, transform_batch,
 };
-use spacetimestamp::validation::{validate_spacetimestamp_batch, validate_sts_schema};
+use spacetimestamp::validation::{
+    validate_id_schema, validate_spacetimestamp_batch, validate_sts_schema,
+};
 use spacetimestamp::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
 
 use spacetimestamp::schemas::SpaceTimestampSchema;
@@ -55,24 +57,17 @@ const SEGMENTS_PER_LIMIT: usize = 8;
 /// Rows older than (latest stored timestamp − this window) are excluded.
 const CURRENT_STATE_WINDOW_NS: u64 = 3_600 * 1_000_000_000; // 1 hour
 
-/// How an id column's Arrow type is described in a schema-validation error.
-///
-/// The type itself always comes from [`id_type`], so this string is documentation
-/// for the reader of the error and cannot drift into being the check.
-const ID_TYPE_DESC: &str = "FixedSizeBinary(16)";
-
 /// An append-only store of [`RecordBatch`]es forming the soloc Universal Ledger.
 ///
-/// Schema-agnostic: works with any Arrow schema that embeds a spacetimestamp struct column.
-/// The schema and `id_column` name are fixed at construction and
-/// validated against the provided schema before the ledger is created.
+/// Schema-agnostic: works with any Arrow schema that has an [`ID_COLUMN`] and embeds a
+/// spacetimestamp struct column. The schema is fixed and validated at construction.
 ///
 /// eg. for the standard entity schema, construct with:
 /// ```
 /// use soloc_ledger::schemas::entity::entity_schema;
 /// use soloc_ledger::ledger::Ledger;
 ///
-/// let ledger = Ledger::new(&entity_schema(), "entity_id").unwrap();
+/// let ledger = Ledger::new(&entity_schema()).unwrap();
 /// ```
 #[derive(Debug)]
 pub struct Ledger {
@@ -93,8 +88,6 @@ pub struct Ledger {
     /// Set once the over-budget warning has been logged, so it is not repeated on every
     /// append. Cleared when eviction brings the ledger back within budget.
     over_budget_warned: bool,
-    /// Name of the entity-identity column (e.g. `"entity_id"`). Empty string = no id column.
-    id_column: String,
     /// Parent graph derived from appended rows. Topology only, never a pose value.
     transform_tree: TransformTree,
     /// Highest-epoch pose seen for each entity, so the common "where is X now" lookup
@@ -122,7 +115,7 @@ struct Segment {
 impl Segment {
     /// Measures and indexes `batch`. Epochs honour each row's `timescale_id`, so the range is
     /// right even for a loaded batch that was never normalised to TAI.
-    fn new(batch: RecordBatch, id_column: &str) -> Result<Self, String> {
+    fn new(batch: RecordBatch) -> Result<Self, String> {
         let (mut min_epoch, mut max_epoch) = (Duration::MAX, Duration::MIN);
         let sts = StsColumns::try_new(&batch)?;
         for row in 0..batch.num_rows() {
@@ -134,7 +127,7 @@ impl Segment {
             min_epoch = min_epoch.min(epoch);
             max_epoch = max_epoch.max(epoch);
         }
-        let index = build_index(&batch, id_column);
+        let index = build_index(&batch);
         let bytes = allocated_bytes(&batch) + index_bytes(&index);
         Ok(Self {
             batch,
@@ -153,9 +146,9 @@ impl Segment {
 
 /// Each entity's row numbers in `batch`, sorted by (epoch, row). Rows whose id does not decode
 /// are left out, and a batch without a readable id column gets an empty index.
-fn build_index(batch: &RecordBatch, id_column: &str) -> IdMap<Vec<u32>> {
+fn build_index(batch: &RecordBatch) -> IdMap<Vec<u32>> {
     let mut index: IdMap<Vec<u32>> = IdMap::default();
-    let Some(cols) = PoseColumns::try_new(batch, id_column) else {
+    let Some(cols) = PoseColumns::try_new(batch) else {
         return index;
     };
     for row in 0..batch.num_rows() {
@@ -219,14 +212,10 @@ fn within_target(bytes: usize, target: usize) -> bool {
 /// Each chunk is copied into its own buffers, so evicting one frees its memory. A zero-copy
 /// slice would keep the whole original allocation alive, and so would a single-input
 /// `concat`, which arrow returns as a slice.
-fn split_oversized(
-    batch: &RecordBatch,
-    max_bytes: usize,
-    id_column: &str,
-) -> Result<Vec<Segment>, String> {
+fn split_oversized(batch: &RecordBatch, max_bytes: usize) -> Result<Vec<Segment>, String> {
     let (bytes, rows) = (allocated_bytes(batch), batch.num_rows());
     if within_target(bytes, max_bytes) || rows < 2 {
-        return Ok(vec![Segment::new(batch.clone(), id_column)?]);
+        return Ok(vec![Segment::new(batch.clone())?]);
     }
     // Rounded down, so a chunk's share of the bytes stays within `max_bytes`.
     let chunk_rows = (rows * max_bytes / bytes).max(1);
@@ -237,7 +226,7 @@ fn split_oversized(
             let indices = UInt64Array::from_iter_values(start as u64..end);
             let chunk = arrow::compute::take_record_batch(batch, &indices)
                 .map_err(|e| format!("failed to split a batch: {e}"))?;
-            Segment::new(chunk, id_column)
+            Segment::new(chunk)
         })
         .collect()
 }
@@ -272,12 +261,10 @@ struct LatestPose {
 }
 
 impl Ledger {
-    /// Creates an empty ledger from `schema`, validating that it contains a `"spacetimestamp"`
-    /// struct column with all required STS sub-fields, and (if non-empty) that `id_column`
-    /// exists in the schema.
-    pub fn new(schema: &SchemaRef, id_column: &str) -> Result<Self, String> {
-        Self::validate_schema(schema, id_column)?;
-        Ok(Self::from_parts(schema.clone(), id_column))
+    /// Creates an empty ledger from `schema`, validated by [`Ledger::validate_schema`].
+    pub fn new(schema: &SchemaRef) -> Result<Self, String> {
+        Self::validate_schema(schema)?;
+        Ok(Self::from_parts(schema.clone()))
     }
 
     /// Creates an empty ledger from a [`SpaceTimestampSchema`] implementor.
@@ -292,7 +279,7 @@ impl Ledger {
     /// # Ok::<(), String>(())
     /// ```
     pub fn for_schema<S: SpaceTimestampSchema>() -> Result<Self, String> {
-        Self::new(&S::schema(), S::id_column())
+        Self::new(&S::schema())
     }
 
     /// Returns the Arrow schema this ledger was created with.
@@ -327,25 +314,11 @@ impl Ledger {
         self.names.display(id)
     }
 
-    /// Validates that `schema` contains a `"spacetimestamp"` struct with all required STS fields
-    /// and (if non-empty) that `id_column` exists.
-    fn validate_schema(schema: &SchemaRef, id_column: &str) -> Result<(), String> {
+    /// Validates that `schema` has a `"spacetimestamp"` struct with all required STS fields
+    /// and a valid [`ID_COLUMN`].
+    fn validate_schema(schema: &SchemaRef) -> Result<(), String> {
         validate_sts_schema(schema)?;
-
-        if !id_column.is_empty() {
-            let field = schema
-                .field_with_name(id_column)
-                .map_err(|_| format!("id_column '{id_column}' not found in schema"))?;
-            if *field.data_type() != id_type() {
-                return Err(format!(
-                    "id_column '{id_column}' has wrong Arrow type — expected \
-                     {ID_TYPE_DESC}, got {:?}",
-                    field.data_type()
-                ));
-            }
-        }
-
-        Ok(())
+        validate_id_schema(schema)
     }
 
     /// Validates and appends a batch to the ledger, normalizing all timestamps to TAI.
@@ -360,15 +333,13 @@ impl Ledger {
         let batch = conform_to_schema(batch, &self.schema)?;
         validate_spacetimestamp_batch(&batch)?;
         // Measured before anything is mutated, so a failure here leaves the ledger unchanged.
-        let segment = Segment::new(normalize_batch_to_tai(&batch)?, &self.id_column)?;
+        let segment = Segment::new(normalize_batch_to_tai(&batch)?)?;
 
         // Topology is derived from the *normalised* rows so every epoch compared is on the
         // TAI scale. A batch that would introduce a cycle, or that names a frame which
         // cannot exist, is rejected as a whole; `ingest_batch` stages its edges internally,
         // so a rejected batch leaves the tree untouched and nothing is pushed below.
-        let outcome = self
-            .transform_tree
-            .ingest_batch(&segment.batch, &self.id_column)?;
+        let outcome = self.transform_tree.ingest_batch(&segment.batch)?;
         self.update_pose_cache(&segment.batch, outcome.latest_rows);
 
         self.push_segment(segment);
@@ -380,13 +351,10 @@ impl Ledger {
     /// Errors if the stored data contains a cycle, which a ledger built through `append`
     /// cannot produce; a file that trips this was written by something that bypassed it.
     fn rebuild_derived_state(&mut self) -> Result<(), String> {
-        if self.id_column.is_empty() {
-            return Ok(());
-        }
         // Cloned (cheap, `Arc`s) so the ingest below can mutate self.
         let batches: Vec<RecordBatch> = self.all_batches().cloned().collect();
         for batch in &batches {
-            let outcome = self.transform_tree.ingest_batch(batch, &self.id_column)?;
+            let outcome = self.transform_tree.ingest_batch(batch)?;
             self.update_pose_cache(batch, outcome.latest_rows);
         }
         Ok(())
@@ -427,7 +395,7 @@ impl Ledger {
         if latest_rows.is_empty() {
             return;
         }
-        let Some(cols) = PoseColumns::try_new(batch, &self.id_column) else {
+        let Some(cols) = PoseColumns::try_new(batch) else {
             return;
         };
 
@@ -475,16 +443,7 @@ impl Ledger {
     /// Segments are kept to about an eighth of the limit (at most 256 MiB). Sealed segments
     /// well over that (e.g. a file saved before segments existed) are first split into copied
     /// chunks, one segment at a time, so eviction can drop them a piece at a time.
-    ///
-    /// Errors for a ledger with no id column, which has no entities whose rows to pin.
     pub fn set_memory_limit(&mut self, limit: Option<usize>) -> Result<(), String> {
-        if limit.is_some() && self.id_column.is_empty() {
-            return Err(
-                "a memory limit needs an id column: without one, no row is any entity's latest \
-                 and eviction could drop everything"
-                    .to_string(),
-            );
-        }
         self.memory_limit = limit;
         self.over_budget_warned = false;
         self.split_sealed_segments();
@@ -510,7 +469,7 @@ impl Ledger {
                 self.segments.push(segment);
                 continue;
             }
-            match split_oversized(&segment.batch, target, &self.id_column) {
+            match split_oversized(&segment.batch, target) {
                 Ok(chunks) => {
                     let chunk_bytes: usize = chunks.iter().map(|c| c.bytes).sum();
                     self.resident_bytes = self.resident_bytes - segment.bytes + chunk_bytes;
@@ -577,7 +536,7 @@ impl Ledger {
         };
         let pinned = match pinned.num_rows() {
             0 => None,
-            _ => Some(Segment::new(pinned, &self.id_column)?),
+            _ => Some(Segment::new(pinned)?),
         };
 
         let victim = self.segments.remove(idx);
@@ -597,7 +556,7 @@ impl Ledger {
     /// Every row at that epoch is kept, not just one, so `current_state`'s priority rule
     /// still sees every candidate.
     fn still_latest(&self, batch: &RecordBatch) -> Result<RecordBatch, String> {
-        let Some(cols) = PoseColumns::try_new(batch, &self.id_column) else {
+        let Some(cols) = PoseColumns::try_new(batch) else {
             return Ok(RecordBatch::new_empty(self.schema.clone()));
         };
         let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
@@ -636,7 +595,7 @@ impl Ledger {
             tail => arrow::compute::concat_batches(&self.schema, tail.iter().map(|s| &s.batch))
                 .map_err(|e| e.to_string()),
         };
-        let sealed = merged.and_then(|batch| split_oversized(&batch, target, &self.id_column));
+        let sealed = merged.and_then(|batch| split_oversized(&batch, target));
         let Ok(sealed) = sealed else {
             return;
         };
@@ -712,18 +671,14 @@ impl Ledger {
     }
 
     /// Returns the most recent batch in the ledger, optionally filtered to specific entity IDs.
-    ///
-    /// If `entity_ids` is `Some` and this ledger has no `id_column`, returns `None`.
     pub fn latest_snapshot(&self, entity_ids: Option<&[PrescribedId]>) -> Option<RecordBatch> {
         let last = self.all_batches().last()?;
 
-        let ids = match entity_ids {
-            None => return Some(last.clone()),
-            Some(_) if self.id_column.is_empty() => return None,
-            Some(ids) => ids,
+        let Some(ids) = entity_ids else {
+            return Some(last.clone());
         };
 
-        let entity_col = id_column_of(last.column_by_name(&self.id_column)?, &self.id_column)?;
+        let entity_col = id_column_of(last.column_by_name(ID_COLUMN)?, ID_COLUMN)?;
 
         let mut mask = BooleanBuilder::with_capacity(last.num_rows());
         for row in 0..last.num_rows() {
@@ -779,13 +734,8 @@ impl Ledger {
     /// Returns the pose of `entity_id` relative to its parent, from its row with the latest
     /// timestamp ≤ `epoch`.
     ///
-    /// Returns `None` if this ledger has no `id_column`, or if the entity has no entry
-    /// at or before `epoch`.
+    /// Returns `None` if the entity has no entry at or before `epoch`.
     pub fn resolve_frame_at(&self, entity_id: PrescribedId, epoch: Epoch) -> Option<ParentPose> {
-        if self.id_column.is_empty() {
-            return None;
-        }
-
         let target_dur = epoch - j2000_tai();
 
         // Fast path. The cached epoch is the highest ever ingested for this entity, so if
@@ -807,7 +757,7 @@ impl Ledger {
             let Some(rows) = segment.index.get(&entity_id) else {
                 continue;
             };
-            let Some(cols) = PoseColumns::try_new(&segment.batch, &self.id_column) else {
+            let Some(cols) = PoseColumns::try_new(&segment.batch) else {
                 continue;
             };
             let epoch_of = |r: &u32| cols.epoch_at(*r as usize);
@@ -951,10 +901,8 @@ impl Ledger {
     ///
     /// Pair with [`Ledger::save_schema_ipc`] for schema distribution (e.g. baking a
     /// schema file into a Docker image).
-    pub fn load_schema_ipc(path: &Path, id_column: &str) -> Result<Self, String> {
-        let schema = ipc::read_file_schema(path)?;
-        Self::validate_schema(&schema, id_column)?;
-        Ok(Self::from_parts(schema, id_column))
+    pub fn load_schema_ipc(path: &Path) -> Result<Self, String> {
+        Self::new(&ipc::read_file_schema(path)?)
     }
 
     /// Serializes the ledger's schema to an in-memory Arrow IPC buffer with zero data batches.
@@ -968,10 +916,8 @@ impl Ledger {
 
     /// Deserializes a schema from an in-memory Arrow IPC buffer and returns an empty
     /// [`Ledger`] configured with that schema.
-    pub fn from_schema_ipc_bytes(bytes: &[u8], id_column: &str) -> Result<Self, String> {
-        let schema = ipc::read_bytes_schema(bytes)?;
-        Self::validate_schema(&schema, id_column)?;
-        Ok(Self::from_parts(schema, id_column))
+    pub fn from_schema_ipc_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::new(&ipc::read_bytes_schema(bytes)?)
     }
 
     /// Returns the maximum stored timestamp as a J2000-relative [`Duration`], or `None`
@@ -983,15 +929,14 @@ impl Ledger {
             .max()
     }
 
-    /// Returns the single best pose per row-key across the entire ledger.
+    /// Returns the single best pose per entity across the entire ledger.
     ///
     /// "Best" is determined by:
     /// 1. Most recent timestamp (highest `duration_centuries` / `duration_ns`).
     /// 2. For equal timestamps, source priority: `MEASURED` > `ESTIMATED` > `SIMULATED`.
     /// 3. For equal timestamps and equal priority, later insertion order wins.
     ///
-    /// `id_filter`: if `Some`, only rows whose id-column value is in the set are included.
-    ///   If this ledger has no `id_column`, an `id_filter` of `Some(_)` returns an empty batch.
+    /// `id_filter`: if `Some`, only rows whose id is in the set are included.
     ///
     /// `not_before`: rows whose timestamp is strictly before this epoch are excluded.
     ///   When `None`, defaults to one hour before the latest stored timestamp.
@@ -1012,51 +957,28 @@ impl Ledger {
         };
         let id_filter_set: Option<IdSet> = id_filter.map(|ids| ids.iter().copied().collect());
 
-        // If caller asked for specific ids but we have no id column, return empty.
-        if id_filter_set.is_some() && self.id_column.is_empty() {
-            return Ok(RecordBatch::new_empty(self.schema.clone()));
-        }
-
-        // row_key → (epoch_dur, priority, batch_idx, row_idx)
-        let mut best: HashMap<RowKey, (Duration, u8, usize, usize)> = HashMap::new();
+        // id → (epoch_dur, priority, batch_idx, row_idx)
+        let mut best: IdMap<(Duration, u8, usize, usize)> = IdMap::default();
 
         let batches: Vec<&RecordBatch> = self.all_batches().collect();
         for (batch_idx, batch) in batches.iter().enumerate() {
-            // id column lookup — `None` if absent, wrong type, or null-bearing, in which case
-            // the rows below fall back to being keyed by index.
-            let eid_col_opt = if self.id_column.is_empty() {
-                None
-            } else {
-                batch
-                    .column_by_name(&self.id_column)
-                    .and_then(|c| id_column_of(c, &self.id_column))
-            };
-
-            let Ok(sts) = StsColumns::try_new(batch) else {
+            let Some(cols) = PoseColumns::try_new(batch) else {
                 continue;
             };
 
             for row in 0..batch.num_rows() {
-                // Derive a row key: the entity id if there is one, else the row index.
-                let row_key = match eid_col_opt {
-                    Some(col) => match id_at(col, row) {
-                        Ok(id) => RowKey::Id(id),
-                        // A row whose id will not decode cannot be grouped with anything.
-                        // Falling back to `RowKey::Row` here would mix index keys into an
-                        // id-keyed batch and let this row collide with an unrelated one.
-                        Err(_) => continue,
-                    },
-                    None => RowKey::Row(row),
+                // A row whose id will not decode cannot be grouped with anything.
+                let Some(id) = cols.id_at(row) else {
+                    continue;
                 };
 
                 if let Some(ref filter) = id_filter_set
-                    && !matches!(row_key, RowKey::Id(id) if filter.contains(&id))
+                    && !filter.contains(&id)
                 {
                     continue;
                 }
 
-                let (centuries, nanos) = sts.epoch_parts_at(row);
-                let dur = Duration::from_parts(centuries, nanos);
+                let dur = cols.epoch_at(row);
 
                 if let Some(c) = cutoff
                     && dur < c
@@ -1064,9 +986,9 @@ impl Ledger {
                     continue;
                 }
 
-                let priority = sts.estimate_at(row)?.priority();
+                let priority = cols.sts.estimate_at(row)?.priority();
 
-                let update = match best.get(&row_key) {
+                let update = match best.get(&id) {
                     None => true,
                     Some(&(best_dur, best_pri, _, _)) => {
                         dur > best_dur || (dur == best_dur && priority < best_pri)
@@ -1074,7 +996,7 @@ impl Ledger {
                 };
 
                 if update {
-                    best.insert(row_key, (dur, priority, batch_idx, row));
+                    best.insert(id, (dur, priority, batch_idx, row));
                 }
             }
         }
@@ -1099,10 +1021,10 @@ impl Ledger {
 
     /// Loads a ledger from an Arrow IPC file previously saved with [`Ledger::save_ipc`].
     ///
-    /// Reads the schema from the IPC file and validates it against `sts_column` and `id_column`.
-    pub fn load_ipc(path: &Path, id_column: &str) -> Result<Self, String> {
+    /// Reads the schema from the IPC file and validates it (see [`Ledger::new`]).
+    pub fn load_ipc(path: &Path) -> Result<Self, String> {
         let (schema, batches) = ipc::read_file(path)?;
-        let mut ledger = Self::from_loaded(schema, batches, id_column, "IPC file")?;
+        let mut ledger = Self::from_loaded(schema, batches, "IPC file")?;
 
         let names_path = names_sibling_path(path);
         if names_path.exists() {
@@ -1131,14 +1053,14 @@ impl Ledger {
 
     /// Deserializes a ledger from an in-memory Arrow IPC buffer.
     ///
-    /// Reads the schema from the IPC bytes and validates it against `sts_column` and `id_column`.
-    pub fn load_ipc_from_bytes(bytes: &[u8], id_column: &str) -> Result<Self, String> {
+    /// Reads the schema from the IPC bytes and validates it (see [`Ledger::new`]).
+    pub fn load_ipc_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let (schema, batches) = ipc::read_bytes(bytes)?;
-        Self::from_loaded(schema, batches, id_column, "IPC bytes")
+        Self::from_loaded(schema, batches, "IPC bytes")
     }
 
     /// Assembles an empty ledger without validating `schema`.
-    fn from_parts(schema: SchemaRef, id_column: &str) -> Self {
+    fn from_parts(schema: SchemaRef) -> Self {
         Self {
             schema,
             pinned: None,
@@ -1147,7 +1069,6 @@ impl Ledger {
             resident_bytes: 0,
             memory_limit: None,
             over_budget_warned: false,
-            id_column: id_column.to_string(),
             transform_tree: TransformTree::new(),
             latest_pose: IdMap::default(),
             names: NameRegistry::new(),
@@ -1164,16 +1085,15 @@ impl Ledger {
     fn from_loaded(
         schema: SchemaRef,
         batches: Vec<RecordBatch>,
-        id_column: &str,
         source: &str,
     ) -> Result<Self, String> {
-        Self::validate_schema(&schema, id_column)?;
+        Self::validate_schema(&schema)?;
         if batches.is_empty() {
             return Err(format!("{source} contained no record batches"));
         }
-        let mut ledger = Self::from_parts(schema, id_column);
+        let mut ledger = Self::from_parts(schema);
         for batch in batches {
-            let segment = Segment::new(batch, id_column)?;
+            let segment = Segment::new(batch)?;
             ledger.resident_bytes += segment.bytes;
             ledger.segments.push(segment);
         }
@@ -1253,17 +1173,10 @@ fn id_column_of<'a>(arr: &'a dyn Array, name: &str) -> Option<&'a FixedSizeBinar
     (col.null_count() == 0).then_some(col)
 }
 
-/// What [`Ledger::current_state`] groups rows by: the entity id when the ledger has an id
-/// column, and the row index otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum RowKey {
-    Id(PrescribedId),
-    Row(usize),
-}
-
 /// The identity and pose columns of one batch.
 ///
-/// Shared by [`build_index`], [`Ledger::resolve_frame_at`] and [`Ledger::update_pose_cache`]
+/// Shared by [`build_index`], [`Ledger::resolve_frame_at`], [`Ledger::update_pose_cache`] and
+/// [`Ledger::current_state`]
 /// so they can never drift in how they read a row. Every accessor is indexed by row number.
 struct PoseColumns<'a> {
     ids: &'a FixedSizeBinaryArray,
@@ -1273,9 +1186,9 @@ struct PoseColumns<'a> {
 impl<'a> PoseColumns<'a> {
     /// Locates every column needed to read a pose, or `None` if any is absent or has an
     /// unexpected type
-    fn try_new(batch: &'a RecordBatch, id_column: &str) -> Option<Self> {
+    fn try_new(batch: &'a RecordBatch) -> Option<Self> {
         Some(Self {
-            ids: id_column_of(batch.column_by_name(id_column)?, id_column)?,
+            ids: id_column_of(batch.column_by_name(ID_COLUMN)?, ID_COLUMN)?,
             sts: StsColumns::try_new(batch).ok()?,
         })
     }
@@ -1356,20 +1269,23 @@ mod tests {
         std::fs::remove_file(names_sibling_path(path)).ok();
     }
 
-    /// Schema matching make_batch(), just a spacetimestamp struct
-    fn sts_only_schema() -> SchemaRef {
+    /// Schema matching make_batch(): an id and a spacetimestamp struct.
+    fn minimal_schema() -> SchemaRef {
         let sts_ref = sts_schema();
         Arc::new(
-            Schema::new(vec![Field::new(
-                "spacetimestamp",
-                DataType::Struct(sts_ref.fields().clone()),
-                false,
-            )])
+            Schema::new(vec![
+                spacetimestamp::identity::id_field("id"),
+                Field::new(
+                    "spacetimestamp",
+                    DataType::Struct(sts_ref.fields().clone()),
+                    false,
+                ),
+            ])
             .with_metadata(sts_ref.metadata().clone()),
         )
     }
 
-    /// Build a minimal single-row batch that embeds a spacetimestamp struct column.
+    /// Build a minimal single-row batch for `demo("probe")`.
     fn make_batch(pos: [f64; 3], ns: u64) -> RecordBatch {
         let mut builder = SpaceTimestampBuilder::new(1);
         builder.append_spacetimestamp(
@@ -1386,22 +1302,27 @@ mod tests {
             None,
         );
         let struct_array = builder.finish_as_struct();
-        let schema = sts_only_schema();
-        RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).unwrap()
+        let ids =
+            FixedSizeBinaryArray::try_from_iter(std::iter::once(demo("probe").as_bytes())).unwrap();
+        RecordBatch::try_new(
+            minimal_schema(),
+            vec![Arc::new(ids), Arc::new(struct_array)],
+        )
+        .unwrap()
     }
 
-    fn make_sts_ledger() -> Ledger {
-        Ledger::new(&sts_only_schema(), "").unwrap()
+    fn make_minimal_ledger() -> Ledger {
+        Ledger::new(&minimal_schema()).unwrap()
     }
 
     fn make_entity_ledger() -> Ledger {
         use crate::schemas::entity::entity_schema;
-        Ledger::new(&entity_schema(), "entity_id").unwrap()
+        Ledger::new(&entity_schema()).unwrap()
     }
 
     #[test]
     fn test_append_and_len() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         assert!(ledger.is_empty());
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 1000)).unwrap();
@@ -1410,7 +1331,7 @@ mod tests {
 
     #[test]
     fn test_query_no_filter_returns_all_rows() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([10.0, 0.0, 0.0], 1000)).unwrap();
         let result = ledger.query(&SpatiotemporalFilter::new()).unwrap();
@@ -1419,7 +1340,7 @@ mod tests {
 
     #[test]
     fn test_query_spatial_filter() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([1.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([100.0, 0.0, 0.0], 0)).unwrap();
         let filter = SpatiotemporalFilter::new().with_spatial([0.0, 0.0, 0.0], 5.0);
@@ -1433,7 +1354,7 @@ mod tests {
         let t1 = j2000 + Duration::from_parts(0, 400);
         let t2 = j2000 + Duration::from_parts(0, 600);
 
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 500)).unwrap();
         ledger.append(make_batch([2.0, 0.0, 0.0], 9999)).unwrap();
@@ -1445,7 +1366,7 @@ mod tests {
 
     #[test]
     fn test_stream_query_yields_per_batch() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 1000)).unwrap();
 
@@ -1459,7 +1380,7 @@ mod tests {
 
     #[test]
     fn test_latest_snapshot_returns_last_batch() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([99.0, 0.0, 0.0], 9999)).unwrap();
         let snap = ledger.latest_snapshot(None).unwrap();
@@ -1468,7 +1389,7 @@ mod tests {
 
     #[test]
     fn test_seal_merges_batches_at_threshold() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         for i in 0..=SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
@@ -1487,7 +1408,7 @@ mod tests {
     /// buffers, so no row is ever copied twice.
     #[test]
     fn test_seal_never_recopies_a_sealed_segment() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         for i in 0..n {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
@@ -1503,22 +1424,33 @@ mod tests {
         assert_eq!(ledger.segments[1].batch.num_rows(), n);
     }
 
-    /// `resident_bytes` tracks the batches actually held, through appends and seals.
+    /// Bytes held by every stored batch and its index.
+    fn held_bytes(ledger: &Ledger) -> usize {
+        ledger
+            .all_segments()
+            .map(|s| allocated_bytes(&s.batch) + index_bytes(&s.index))
+            .sum()
+    }
+
+    /// `resident_bytes` tracks the batches and indexes actually held, through appends and seals.
     #[test]
     fn test_resident_bytes_is_the_sum_of_stored_batches() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         assert_eq!(ledger.resident_bytes(), 0);
         for i in 0..SEGMENT_THRESHOLD + 5 {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
-            let held: usize = ledger.all_batches().map(allocated_bytes).sum();
-            assert_eq!(ledger.resident_bytes(), held, "after append {i}");
+            assert_eq!(
+                ledger.resident_bytes(),
+                held_bytes(&ledger),
+                "after append {i}"
+            );
         }
     }
 
     /// Segment epoch ranges come from the rows, including a sealed segment's.
     #[test]
     fn test_segment_epoch_range() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         for i in 0..=SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([0.0; 3], 1000 + i as u64))
@@ -1540,7 +1472,7 @@ mod tests {
     /// full scan would.
     #[test]
     fn test_time_range_query_prunes_segments_but_returns_the_same_rows() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         // Two sealed segments, ns [0, n) and [n, 2n), and a tail at ns [2n, 2n + 3).
         for i in 0..2 * n + 3 {
@@ -1574,7 +1506,7 @@ mod tests {
 
     #[test]
     fn test_seal_preserves_row_count() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         for i in 0..n {
             ledger
@@ -1591,7 +1523,7 @@ mod tests {
 
     #[test]
     fn test_no_seal_below_threshold() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         for i in 0..SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
@@ -1604,7 +1536,7 @@ mod tests {
     /// server hands over Flight, and the path form additionally writes the sibling names file.
     #[test]
     fn test_save_and_load_ipc_round_trips_through_both_transports() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
         ledger.append(make_batch([4.0, 5.0, 6.0], 1000)).unwrap();
 
@@ -1613,8 +1545,8 @@ mod tests {
         ledger.save_ipc(&path).unwrap();
 
         for loaded in [
-            Ledger::load_ipc_from_bytes(&bytes, "").unwrap(),
-            Ledger::load_ipc(&path, "").unwrap(),
+            Ledger::load_ipc_from_bytes(&bytes).unwrap(),
+            Ledger::load_ipc(&path).unwrap(),
         ] {
             // Each stored batch is saved as its own IPC batch, so both come back.
             assert_eq!(loaded.len(), 2);
@@ -1629,20 +1561,19 @@ mod tests {
     /// same batches, in the same order.
     #[test]
     fn test_multi_batch_ipc_round_trip_keeps_batches_and_order() {
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         for i in 0..2 * (SEGMENT_THRESHOLD + 1) + 3 {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
                 .unwrap();
         }
-        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap(), "").unwrap();
+        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
 
         assert_eq!(loaded.len(), ledger.len());
         let before: Vec<&RecordBatch> = ledger.all_batches().collect();
         let after: Vec<&RecordBatch> = loaded.all_batches().collect();
         assert_eq!(before, after);
-        let held: usize = after.iter().copied().map(allocated_bytes).sum();
-        assert_eq!(loaded.resident_bytes(), held);
+        assert_eq!(loaded.resident_bytes(), held_bytes(&loaded));
     }
 
     /// Saving after a seal keeps an entity ledger whole: the reloaded ledger has the same
@@ -1670,12 +1601,11 @@ mod tests {
         }
         assert_eq!(ledger.segments.len(), 1, "a seal has happened");
 
-        let loaded =
-            Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap(), "entity_id").unwrap();
+        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
 
         let sorted = |l: &Ledger| {
             let state = l.current_state(None, Some(j2000())).unwrap();
-            let ids = state.column_by_name("entity_id").unwrap();
+            let ids = state.column_by_name("id").unwrap();
             let order = arrow::compute::sort_to_indices(ids, None, None).unwrap();
             arrow::compute::take_record_batch(&state, &order).unwrap()
         };
@@ -1756,7 +1686,7 @@ mod tests {
                 .unwrap();
         }
         let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let loaded = Ledger::load_ipc_from_bytes(&bytes, "entity_id").unwrap();
+        let loaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
         assert!(
             loaded.resident_bytes() <= 2 * bytes.len(),
             "{} resident for a {}-byte file",
@@ -1782,7 +1712,7 @@ mod tests {
     fn test_split_oversized_copies_chunks_within_the_cap() {
         let batch = timeline(1000);
         let cap = allocated_bytes(&batch) / 4;
-        let chunks = split_oversized(&batch, cap, "entity_id").unwrap();
+        let chunks = split_oversized(&batch, cap).unwrap();
 
         assert!(chunks.len() >= 4, "{} chunks", chunks.len());
         let rejoined =
@@ -1806,7 +1736,7 @@ mod tests {
     #[test]
     fn test_split_oversized_keeps_a_batch_within_the_cap() {
         let batch = timeline(10);
-        let chunks = split_oversized(&batch, allocated_bytes(&batch), "entity_id").unwrap();
+        let chunks = split_oversized(&batch, allocated_bytes(&batch)).unwrap();
         assert_eq!(chunks.len(), 1);
         assert_eq!(allocations(&chunks[0].batch), allocations(&batch));
     }
@@ -1818,8 +1748,7 @@ mod tests {
     fn test_memory_limit_splits_a_loaded_single_batch_segment() {
         let mut source = make_entity_ledger();
         source.append(timeline(1000)).unwrap();
-        let mut ledger =
-            Ledger::load_ipc_from_bytes(&source.save_ipc_to_bytes().unwrap(), "entity_id").unwrap();
+        let mut ledger = Ledger::load_ipc_from_bytes(&source.save_ipc_to_bytes().unwrap()).unwrap();
         assert_eq!(ledger.segments.len(), 1);
 
         let limit = ledger.resident_bytes() / 2;
@@ -1848,8 +1777,7 @@ mod tests {
         ledger.set_memory_limit(Some(limit)).unwrap();
         ledger.append(batch).unwrap();
 
-        let mut loaded =
-            Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap(), "entity_id").unwrap();
+        let mut loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
         loaded.set_memory_limit(Some(limit)).unwrap();
         assert_eq!(loaded.len(), ledger.len());
         assert_eq!(row_count(&loaded), row_count(&ledger));
@@ -1869,13 +1797,6 @@ mod tests {
         let kept = row_count(&ledger);
         assert!(kept > 250, "only {kept} of 1000 rows kept");
         assert!(kept < 1000, "nothing was evicted");
-    }
-
-    #[test]
-    fn test_set_memory_limit_requires_an_id_column() {
-        let mut ledger = make_sts_ledger();
-        assert!(ledger.set_memory_limit(Some(1 << 20)).is_err());
-        assert!(ledger.set_memory_limit(None).is_ok());
     }
 
     /// Over a long run, resident bytes never exceed the limit (which is above what the tail
@@ -1987,8 +1908,7 @@ mod tests {
         // beacon@0, truck@1, rover@1 (Earth) trimmed, rover@early (beacon) in force, rover@late.
         assert_eq!(ledger.export_topology().unwrap().num_rows(), 4);
 
-        let loaded =
-            Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap(), "entity_id").unwrap();
+        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
         let future = at_ns(steps + 1000);
         for id in [beacon, rover, truck] {
             assert_eq!(
@@ -2051,10 +1971,10 @@ mod tests {
 
     #[test]
     fn test_save_and_load_schema_ipc_round_trip() {
-        let ledger = make_sts_ledger();
+        let ledger = make_minimal_ledger();
         let path = std::env::temp_dir().join("soloc_schema_test.arrows");
         ledger.save_schema_ipc(&path).unwrap();
-        let loaded = Ledger::load_schema_ipc(&path, "").unwrap();
+        let loaded = Ledger::load_schema_ipc(&path).unwrap();
         assert!(loaded.is_empty(), "schema-loaded ledger must be empty");
         assert_eq!(loaded.schema(), ledger.schema());
         std::fs::remove_file(path).ok();
@@ -2062,9 +1982,9 @@ mod tests {
 
     #[test]
     fn test_schema_to_and_from_ipc_bytes_round_trip() {
-        let ledger = make_sts_ledger();
+        let ledger = make_minimal_ledger();
         let bytes = ledger.schema_to_ipc_bytes().unwrap();
-        let loaded = Ledger::from_schema_ipc_bytes(&bytes, "").unwrap();
+        let loaded = Ledger::from_schema_ipc_bytes(&bytes).unwrap();
         assert!(loaded.is_empty());
         assert_eq!(loaded.schema(), ledger.schema());
     }
@@ -2073,11 +1993,11 @@ mod tests {
     fn test_load_schema_ipc_ignores_data_batches() {
         // Save a ledger that has data, then reload it as schema-only.
         // The resulting ledger should be empty regardless of what was in the file.
-        let mut ledger = make_sts_ledger();
+        let mut ledger = make_minimal_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
         let path = std::env::temp_dir().join("soloc_schema_data_test.arrows");
         ledger.save_ipc(&path).unwrap();
-        let schema_only = Ledger::load_schema_ipc(&path, "").unwrap();
+        let schema_only = Ledger::load_schema_ipc(&path).unwrap();
         assert!(
             schema_only.is_empty(),
             "load_schema_ipc must ignore data batches"
@@ -2089,7 +2009,7 @@ mod tests {
     #[test]
     fn test_save_schema_ipc_accepts_empty_ledger() {
         // Unlike save_ipc, save_schema_ipc must not error on an empty ledger.
-        let ledger = make_sts_ledger();
+        let ledger = make_minimal_ledger();
         assert!(ledger.is_empty());
         let path = std::env::temp_dir().join("soloc_schema_empty_test.arrows");
         ledger.save_schema_ipc(&path).unwrap();
@@ -2098,7 +2018,7 @@ mod tests {
 
     #[test]
     fn test_save_ipc_still_rejects_empty_ledger() {
-        let ledger = make_sts_ledger();
+        let ledger = make_minimal_ledger();
         assert!(
             ledger.save_ipc_to_bytes().is_err(),
             "save_ipc_to_bytes must error on empty ledger"
@@ -2119,7 +2039,7 @@ mod tests {
             DataType::Utf8,
             false,
         )]));
-        let err = Ledger::new(&schema, "").unwrap_err();
+        let err = Ledger::new(&schema).unwrap_err();
         assert!(err.contains("spacetimestamp"), "got: {err}");
     }
 
@@ -2131,15 +2051,15 @@ mod tests {
             DataType::Utf8,
             false,
         )]));
-        let err = Ledger::new(&schema, "").unwrap_err();
+        let err = Ledger::new(&schema).unwrap_err();
         assert!(err.contains("Struct"), "got: {err}");
     }
 
     #[test]
     fn test_new_rejects_missing_id_column() {
-        let schema = sts_only_schema();
-        let err = Ledger::new(&schema, "entity_id").unwrap_err();
-        assert!(err.contains("entity_id"), "got: {err}");
+        let schema = Arc::new(Schema::new(vec![minimal_schema().field(1).clone()]));
+        let err = Ledger::new(&schema).unwrap_err();
+        assert!(err.contains("'id'"), "got: {err}");
     }
 
     #[test]
@@ -2160,7 +2080,7 @@ mod tests {
             broken_sts,
             false,
         )]));
-        let err = Ledger::new(&schema, "").unwrap_err();
+        let err = Ledger::new(&schema).unwrap_err();
         assert!(
             err.contains("duration_ns"),
             "error should name the bad field: {err}"
@@ -2188,7 +2108,7 @@ mod tests {
             broken_sts,
             false,
         )]));
-        let err = Ledger::new(&schema, "").unwrap_err();
+        let err = Ledger::new(&schema).unwrap_err();
         assert!(
             err.contains("position"),
             "error should name the missing field: {err}"
@@ -2561,7 +2481,7 @@ mod tests {
     fn test_ipc_round_trip_rebuilds_topology() {
         let ledger = make_two_hop_ledger();
         let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let reloaded = Ledger::load_ipc_from_bytes(&bytes, "entity_id").unwrap();
+        let reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
 
         let ResolvedFrame {
             root, iso_km: iso, ..
@@ -2603,7 +2523,7 @@ mod tests {
         let subset = ledger.latest_snapshot(Some(&[demo("alpha")])).unwrap();
         assert_eq!(subset.num_rows(), 1);
 
-        let ids = id_column_of(subset.column_by_name("entity_id").unwrap(), "entity_id").unwrap();
+        let ids = id_column_of(subset.column_by_name("id").unwrap(), "id").unwrap();
         assert_eq!(
             ids.value_data().len(),
             16,
@@ -2646,7 +2566,7 @@ mod tests {
         assert_eq!(ledger.export_topology().unwrap().num_rows(), 2);
 
         let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let reloaded = Ledger::load_ipc_from_bytes(&bytes, "entity_id").unwrap();
+        let reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
 
         assert_eq!(
             reloaded.export_topology().unwrap().num_rows(),
@@ -2665,7 +2585,7 @@ mod tests {
         let before = ledger.resolve_frame_at(demo("robot"), j2000()).unwrap();
 
         let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let mut reloaded = Ledger::load_ipc_from_bytes(&bytes, "entity_id").unwrap();
+        let mut reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
 
         let cached = reloaded
             .resolve_frame_at(demo("robot"), j2000())
@@ -2730,7 +2650,7 @@ mod tests {
             "save_ipc must write the registry beside the rows"
         );
 
-        let loaded = Ledger::load_ipc(&path, "entity_id").unwrap();
+        let loaded = Ledger::load_ipc(&path).unwrap();
         assert_eq!(
             loaded.names().name_of(&demo("robot")),
             Some(("demo", "robot"))
@@ -2751,8 +2671,7 @@ mod tests {
         ledger.save_ipc(&path).unwrap();
         std::fs::remove_file(names_sibling_path(&path)).unwrap();
 
-        let loaded =
-            Ledger::load_ipc(&path, "entity_id").expect("an absent registry is not an error");
+        let loaded = Ledger::load_ipc(&path).expect("an absent registry is not an error");
         assert!(loaded.names().is_empty());
 
         // The chain still resolves to the same root and the same offset.
@@ -3344,7 +3263,7 @@ mod tests {
     /// answer, including on the epoch-tie rule, where both must keep the *first* row seen.
     fn assert_cache_agrees_with_index(ledger: &Ledger, entity_id: PrescribedId, queries: &[Epoch]) {
         let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let mut indexed = Ledger::load_ipc_from_bytes(&bytes, "entity_id").unwrap();
+        let mut indexed = Ledger::load_ipc_from_bytes(&bytes).unwrap();
         indexed.clear_pose_cache();
 
         for &epoch in queries {
@@ -3640,8 +3559,7 @@ mod tests {
         assert!(first > 0, "nothing was evicted");
 
         let mut reloaded =
-            Ledger::load_ipc_from_bytes(&evicted.save_ipc_to_bytes().unwrap(), "entity_id")
-                .unwrap();
+            Ledger::load_ipc_from_bytes(&evicted.save_ipc_to_bytes().unwrap()).unwrap();
         evicted.clear_pose_cache();
         reloaded.clear_pose_cache();
         for (name, ledger) in [("evicted", &evicted), ("reloaded", &reloaded)] {
@@ -3903,8 +3821,8 @@ mod tests {
         let result = ledger.current_state(None, None).unwrap();
         assert_eq!(result.num_rows(), 3, "expected one row per entity");
 
-        let eid_col = id_column_of(result.column_by_name("entity_id").unwrap(), "entity_id")
-            .expect("entity_id is a non-null FixedSizeBinary(16) column");
+        let eid_col = id_column_of(result.column_by_name("id").unwrap(), "id")
+            .expect("id is a non-null FixedSizeBinary(16) column");
         let seen: IdSet = (0..result.num_rows())
             .map(|row| id_at(eid_col, row).unwrap())
             .collect();

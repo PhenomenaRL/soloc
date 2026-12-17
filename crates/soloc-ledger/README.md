@@ -24,7 +24,7 @@
   ("pinned"), so `current_state` and present-epoch transforms still see every entity, and the
   topology history is trimmed to the window. Segments are kept to about an eighth of the limit
   (splitting larger ones), so eviction is gradual. The limit bounds the ledger's bytes, not the
-  process, and needs an `id_column`.
+  process.
 - **Persistence.** `save_ipc` / `load_ipc` round-trip the ledger through Arrow IPC (local paths or,
   from the server, object-store URLs), one IPC batch per segment, rebuilding all derived state on
   load. A schema-only IPC form lets you bake an empty schema into an image so a fresh server starts
@@ -42,7 +42,7 @@ use soloc_ledger::ledger::Ledger;
 use soloc_ledger::schemas::entity::EntitySchema;
 use spacetimestamp::query::SpatiotemporalFilter;
 
-// Build a ledger for the first-party entity schema (or Ledger::new(&schema, "entity_id")).
+// Build a ledger for the first-party entity schema (or Ledger::new(&schema)).
 let mut ledger = Ledger::for_schema::<EntitySchema>()?;
 
 // Append measurements — validated, TAI-normalized, and topology-ingested in one call.

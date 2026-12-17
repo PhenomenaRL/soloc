@@ -16,7 +16,7 @@
 //! - [`KIND_ABSTRACT`](crate::identity::KIND_ABSTRACT): only applicable for source_id,
 //!   rejected outright as a frame.
 //!
-//! A **child** is always the value of the ledger's `id_column`. There is no stored edge
+//! A **child** is always the value of the row's [`ID_COLUMN`]. There is no stored edge
 //! *kind*: a camera rigidly bolted to a chassis and a spacecraft orbiting a planet are
 //! expressed identically in the data, and so are treated identically here. This module
 //! never looks at a name. Display is the [`NameRegistry`](crate::identity::NameRegistry)'s
@@ -27,7 +27,7 @@
 //! [`TransformTree::ingest_batch`] runs three passes over narrow columns only. It never
 //! reads `position`, `quaternion`, or covariance:
 //!
-//! - **Pass A**: one O(N) sweep over `(entity_id, frame_id, duration_centuries,
+//! - **Pass A**: one O(N) sweep over `(id, frame_id, duration_centuries,
 //!   duration_ns)`. Per distinct id it records the argmax-epoch row (ties: first row
 //!   wins, matching `Ledger::resolve_frame_at`) and whether more than one distinct
 //!   frame was seen. It also carries the **abstract-id check**: an id that is
@@ -57,7 +57,7 @@ use hifitime::Duration;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::identity::{IdMap, IdSet, PrescribedId, as_id_column, id_at, id_field};
+use crate::identity::{ID_COLUMN, IdMap, IdSet, PrescribedId, as_id_column, id_at, id_field};
 use crate::schema::{DURATION_CENTURIES_COLUMN, DURATION_NS_COLUMN, StsColumns};
 
 /// A single parent change: `child_id` became parented to `parent_id` at `epoch`.
@@ -230,33 +230,28 @@ impl TransformTree {
 
     /// Derives topology from `batch` and folds it into this tree.
     ///
-    /// `id_column` names the entity-identity column (e.g. `"entity_id"`); the
-    /// spacetimestamp fields are read from the nested `"spacetimestamp"` struct when
-    /// present, or from top-level columns otherwise.
+    /// Children are read from [`ID_COLUMN`]; the spacetimestamp fields from the nested
+    /// `"spacetimestamp"` struct when present, or from top-level columns otherwise.
     ///
     /// The batch is rejected as a whole if it uses a KIND_ABSTRACT id as a frame,
     /// or if applying it would create a cycle.
     ///
     /// Timestamps are assumed already normalised to TAI; ingesting a batch with mixed
     /// timescales would compare epochs that are not on a common scale.
-    pub fn ingest_batch(
-        &mut self,
-        batch: &RecordBatch,
-        id_column: &str,
-    ) -> Result<IngestOutcome, String> {
-        if batch.num_rows() == 0 || id_column.is_empty() {
+    pub fn ingest_batch(&mut self, batch: &RecordBatch) -> Result<IngestOutcome, String> {
+        if batch.num_rows() == 0 {
             return Ok(IngestOutcome::default());
         }
-        let cols = locate_columns(batch, id_column)?;
+        let cols = locate_columns(batch)?;
 
         // --- Pass A: one O(N) sweep over four narrow columns ---------------------
         let mut scans: IdMap<IdScan> = IdMap::default();
 
         for row in 0..batch.num_rows() {
-            let id = id_at(cols.ids, row).map_err(|e| format!("'{id_column}': {e}"))?;
+            let id = id_at(cols.ids, row).map_err(|e| format!("'{ID_COLUMN}': {e}"))?;
             if id.is_abstract() {
                 return Err(format!(
-                    "'{id_column}' row {row}: {id} is a provenance-only id. Abstract ids \
+                    "'{ID_COLUMN}' row {row}: {id} is a provenance-only id. Abstract ids \
                      label where a row came from and never occupy space, so one can be a \
                      source_id but never an entity."
                 ));
@@ -329,7 +324,7 @@ impl TransformTree {
         // --- Pass C: dirty ids only, in (id, epoch) order ------------------------
         let mut dirty_rows: Vec<(PrescribedId, Duration, usize)> = Vec::new();
         for row in 0..batch.num_rows() {
-            let id = id_at(cols.ids, row).map_err(|e| format!("'{id_column}': {e}"))?;
+            let id = id_at(cols.ids, row).map_err(|e| format!("'{ID_COLUMN}': {e}"))?;
             if dirty_ids.contains(&id) {
                 let (centuries, nanos) = cols.sts.epoch_parts_at(row);
                 dirty_rows.push((id, Duration::from_parts(centuries, nanos), row));
@@ -608,16 +603,13 @@ pub fn topology_schema() -> SchemaRef {
     ]))
 }
 
-/// Locates the caller-named id column and the spacetimestamp columns.
-fn locate_columns<'a>(
-    batch: &'a RecordBatch,
-    id_column: &str,
-) -> Result<NarrowColumns<'a>, String> {
+/// Locates the [`ID_COLUMN`] and the spacetimestamp columns.
+fn locate_columns(batch: &RecordBatch) -> Result<NarrowColumns<'_>, String> {
     let ids = as_id_column(
         batch
-            .column_by_name(id_column)
-            .ok_or_else(|| format!("id column '{id_column}' is missing"))?,
-        id_column,
+            .column_by_name(ID_COLUMN)
+            .ok_or_else(|| format!("id column '{ID_COLUMN}' is missing"))?,
+        ID_COLUMN,
     )?;
 
     Ok(NarrowColumns {
@@ -651,7 +643,7 @@ mod tests {
     /// Minimal entity-shaped schema: an id column plus a nested spacetimestamp struct.
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
-            id_field("entity_id"),
+            id_field("id"),
             Field::new(
                 STS_COLUMN,
                 DataType::Struct(sts_schema().fields().clone()),
@@ -660,7 +652,7 @@ mod tests {
         ]))
     }
 
-    /// Builds a batch from `(entity_id, frame_id, duration_ns)` triples.
+    /// Builds a batch from `(id, frame_id, duration_ns)` triples.
     fn make_batch(rows: &[(PrescribedId, PrescribedId, u64)]) -> RecordBatch {
         let mut ids = id_builder(rows.len());
         let mut sts = SpaceTimestampBuilder::new(rows.len());
@@ -697,21 +689,18 @@ mod tests {
     fn test_first_sighting_creates_edges() {
         let mut tree = TransformTree::new();
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (
-                        ent("truck"),
-                        PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
-                        100,
-                    ),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        100,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (
+                    ent("truck"),
+                    PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                    100,
+                ),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    100,
+                ),
+            ]))
             .unwrap();
 
         assert_eq!(outcome.events.len(), 2);
@@ -729,31 +718,25 @@ mod tests {
     #[test]
     fn test_steady_state_emits_no_events() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(
-                ent("sat"),
-                PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                100,
-            )]),
-            "entity_id",
-        )
+        tree.ingest_batch(&make_batch(&[(
+            ent("sat"),
+            PrescribedId::astronomical_from_name("ICRF").unwrap(),
+            100,
+        )]))
         .unwrap();
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        200,
-                    ),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        300,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    200,
+                ),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    300,
+                ),
+            ]))
             .unwrap();
 
         assert!(
@@ -769,31 +752,28 @@ mod tests {
     fn test_latest_rows_tracks_argmax_epoch_first_wins_on_tie() {
         let mut tree = TransformTree::new();
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        100,
-                    ),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        900,
-                    ),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        900,
-                    ),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        400,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    100,
+                ),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    900,
+                ),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    900,
+                ),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    400,
+                ),
+            ]))
             .unwrap();
         // Row 1 and row 2 tie at the max epoch; the earlier row must win.
         assert_eq!(outcome.latest_rows[&ent("sat")], 1);
@@ -802,16 +782,10 @@ mod tests {
     #[test]
     fn test_reparent_across_batches() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("facility"), 100)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("facility"), 100)]))
+            .unwrap();
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[(ent("robot"), ent("truck"), 500)]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(ent("robot"), ent("truck"), 500)]))
             .unwrap();
 
         assert_eq!(outcome.events.len(), 1);
@@ -825,14 +799,11 @@ mod tests {
         // facility → truck → spaceship, all inside a single unsorted batch.
         let mut tree = TransformTree::new();
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (ent("robot"), ent("truck"), 200),
-                    (ent("robot"), ent("spaceship"), 300),
-                    (ent("robot"), ent("facility"), 100),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (ent("robot"), ent("truck"), 200),
+                (ent("robot"), ent("spaceship"), 300),
+                (ent("robot"), ent("facility"), 100),
+            ]))
             .unwrap();
 
         let parents: Vec<PrescribedId> = outcome.events.iter().map(|e| e.parent_id).collect();
@@ -849,28 +820,22 @@ mod tests {
         // The case epoch-only change detection would miss: the batch's newest row
         // names the same parent the tree already had, but a detour happened between.
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(
-                ent("robot"),
-                PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                50,
-            )]),
-            "entity_id",
-        )
+        tree.ingest_batch(&make_batch(&[(
+            ent("robot"),
+            PrescribedId::astronomical_from_name("ICRF").unwrap(),
+            50,
+        )]))
         .unwrap();
 
         let outcome = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (ent("robot"), ent("truck"), 100),
-                    (
-                        ent("robot"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        200,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (ent("robot"), ent("truck"), 100),
+                (
+                    ent("robot"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    200,
+                ),
+            ]))
             .unwrap();
 
         assert_eq!(outcome.events.len(), 2, "the detour must not be swallowed");
@@ -884,16 +849,10 @@ mod tests {
     #[test]
     fn test_parent_at_historical_replay() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("facility"), 100)]),
-            "entity_id",
-        )
-        .unwrap();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("truck"), 500)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("facility"), 100)]))
+            .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("truck"), 500)]))
+            .unwrap();
 
         assert_eq!(tree.parent_at(ent("robot"), ns(50)), None);
         assert_eq!(tree.parent_at(ent("robot"), ns(100)), Some(ent("facility")));
@@ -908,7 +867,7 @@ mod tests {
     fn test_trim_before_keeps_the_edge_in_force() {
         let mut tree = TransformTree::new();
         for (parent, t) in [("facility", 100), ("truck", 500), ("ship", 2000)] {
-            tree.ingest_batch(&make_batch(&[(ent("robot"), ent(parent), t)]), "entity_id")
+            tree.ingest_batch(&make_batch(&[(ent("robot"), ent(parent), t)]))
                 .unwrap();
         }
         let in_window = [1000, 1999, 2000, 9999];
@@ -938,13 +897,10 @@ mod tests {
     fn test_trim_before_keeps_a_static_entity_resolvable() {
         let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
         let mut tree = TransformTree::new();
-        tree.ingest_batch(&make_batch(&[(ent("beacon"), earth, 0)]), "entity_id")
+        tree.ingest_batch(&make_batch(&[(ent("beacon"), earth, 0)]))
             .unwrap();
-        tree.ingest_batch(
-            &make_batch(&[(ent("rover"), ent("beacon"), 5000)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("rover"), ent("beacon"), 5000)]))
+            .unwrap();
 
         assert_eq!(tree.trim_before(ns(5000)), 0);
         assert_eq!(
@@ -958,16 +914,10 @@ mod tests {
     #[test]
     fn test_trim_before_tie_keeps_the_later_logged_event() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("facility"), 100)]),
-            "entity_id",
-        )
-        .unwrap();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("truck"), 100)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("facility"), 100)]))
+            .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("truck"), 100)]))
+            .unwrap();
         let before = tree.parent_at(ent("robot"), ns(150));
 
         assert_eq!(tree.trim_before(ns(200)), 1);
@@ -978,18 +928,15 @@ mod tests {
     #[test]
     fn test_ancestry_at_multi_hop() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[
-                (
-                    ent("facility"),
-                    PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
-                    100,
-                ),
-                (ent("truck"), ent("facility"), 100),
-                (ent("robot"), ent("truck"), 100),
-            ]),
-            "entity_id",
-        )
+        tree.ingest_batch(&make_batch(&[
+            (
+                ent("facility"),
+                PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                100,
+            ),
+            (ent("truck"), ent("facility"), 100),
+            (ent("robot"), ent("truck"), 100),
+        ]))
         .unwrap();
 
         let chain = tree.ancestry_at(ent("robot"), ns(100)).unwrap();
@@ -1023,11 +970,8 @@ mod tests {
         let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
         let icrf = PrescribedId::astronomical_from_name("ICRF").unwrap();
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(earth, icrf, 100), (ent("sat"), earth, 100)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(earth, icrf, 100), (ent("sat"), earth, 100)]))
+            .unwrap();
 
         assert_eq!(tree.current_parent(earth), Some(icrf));
         assert_eq!(tree.ancestry_at(earth, ns(100)).unwrap(), vec![earth]);
@@ -1040,11 +984,8 @@ mod tests {
     #[test]
     fn test_ancestry_at_stops_at_entity_with_no_rows() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(ent("robot"), ent("never_reported"), 100)]),
-            "entity_id",
-        )
-        .unwrap();
+        tree.ingest_batch(&make_batch(&[(ent("robot"), ent("never_reported"), 100)]))
+            .unwrap();
         let chain = tree.ancestry_at(ent("robot"), ns(100)).unwrap();
         assert_eq!(chain, vec![ent("robot"), ent("never_reported")]);
     }
@@ -1052,10 +993,10 @@ mod tests {
     #[test]
     fn test_cycle_rejected_at_ingest() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(&make_batch(&[(ent("A"), ent("B"), 100)]), "entity_id")
+        tree.ingest_batch(&make_batch(&[(ent("A"), ent("B"), 100)]))
             .unwrap();
         let err = tree
-            .ingest_batch(&make_batch(&[(ent("B"), ent("A"), 100)]), "entity_id")
+            .ingest_batch(&make_batch(&[(ent("B"), ent("A"), 100)]))
             .unwrap_err();
 
         assert!(err.to_lowercase().contains("cycle"), "got: {err}");
@@ -1070,7 +1011,7 @@ mod tests {
     fn test_self_cycle_rejected() {
         let mut tree = TransformTree::new();
         let err = tree
-            .ingest_batch(&make_batch(&[(ent("A"), ent("A"), 100)]), "entity_id")
+            .ingest_batch(&make_batch(&[(ent("A"), ent("A"), 100)]))
             .unwrap_err();
         assert!(err.to_lowercase().contains("cycle"), "got: {err}");
         assert!(tree.is_empty());
@@ -1081,7 +1022,7 @@ mod tests {
         let mut tree = TransformTree::new();
         let pipeline = abs("pipeline_v3");
         let err = tree
-            .ingest_batch(&make_batch(&[(ent("sat"), pipeline, 100)]), "entity_id")
+            .ingest_batch(&make_batch(&[(ent("sat"), pipeline, 100)]))
             .unwrap_err();
 
         assert!(
@@ -1099,21 +1040,18 @@ mod tests {
         let mut tree = TransformTree::new();
         let pipeline = abs("pipeline_v3");
         let err = tree
-            .ingest_batch(
-                &make_batch(&[(
-                    pipeline,
-                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                    100,
-                )]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(
+                pipeline,
+                PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                100,
+            )]))
             .unwrap_err();
 
         assert!(
             err.contains(&pipeline.to_hyphenated()),
             "error should name it: {err}"
         );
-        assert!(err.contains("entity_id"), "error should name it: {err}");
+        assert!(err.contains("'id'"), "error should name it: {err}");
         assert!(
             tree.is_empty(),
             "a rejected batch must leave the tree untouched"
@@ -1142,7 +1080,7 @@ mod tests {
         )]);
         let joined = arrow::compute::concat_batches(&first.schema(), [&first, &second]).unwrap();
 
-        let outcome = tree.ingest_batch(&joined, "entity_id").unwrap();
+        let outcome = tree.ingest_batch(&joined).unwrap();
 
         assert_eq!(
             outcome.events.len(),
@@ -1170,17 +1108,14 @@ mod tests {
         // this pins that the check sweeps every row rather than only the winners.
         let mut tree = TransformTree::new();
         let err = tree
-            .ingest_batch(
-                &make_batch(&[
-                    (ent("sat"), abs("pipeline_v3"), 100),
-                    (
-                        ent("sat"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        200,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (ent("sat"), abs("pipeline_v3"), 100),
+                (
+                    ent("sat"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    200,
+                ),
+            ]))
             .unwrap_err();
         assert!(err.to_lowercase().contains("provenance"), "got: {err}");
     }
@@ -1190,7 +1125,7 @@ mod tests {
         // A terminal astronomical id (here Mars, a body-fixed frame) is a legal parent.
         let mars = PrescribedId::astronomical_from_name("Mars").unwrap();
         let mut tree = TransformTree::new();
-        tree.ingest_batch(&make_batch(&[(ent("probe"), mars, 100)]), "entity_id")
+        tree.ingest_batch(&make_batch(&[(ent("probe"), mars, 100)]))
             .unwrap();
         assert_eq!(tree.current_parent(ent("probe")), Some(mars));
     }
@@ -1226,53 +1161,33 @@ mod tests {
         )
         .unwrap();
 
-        let err = TransformTree::new()
-            .ingest_batch(&batch, "entity_id")
-            .unwrap_err();
+        let err = TransformTree::new().ingest_batch(&batch).unwrap_err();
         assert!(err.contains("version"), "got: {err}");
     }
 
     #[test]
-    fn test_empty_batch_and_missing_id_column_are_noops() {
+    fn test_empty_batch_is_a_noop() {
         let mut tree = TransformTree::new();
         let empty = RecordBatch::new_empty(test_schema());
-        assert!(
-            tree.ingest_batch(&empty, "entity_id")
-                .unwrap()
-                .events
-                .is_empty()
-        );
-        // An empty id_column means the caller's schema has no identity column.
-        assert!(
-            tree.ingest_batch(
-                &make_batch(&[(
-                    ent("a"),
-                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                    1
-                )]),
-                ""
-            )
-            .unwrap()
-            .events
-            .is_empty()
-        );
+        assert!(tree.ingest_batch(&empty).unwrap().events.is_empty());
         assert!(tree.is_empty());
     }
 
     #[test]
     fn test_missing_id_column_errors() {
-        let mut tree = TransformTree::new();
-        let err = tree
-            .ingest_batch(
-                &make_batch(&[(
-                    ent("a"),
-                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                    1,
-                )]),
-                "nope",
-            )
-            .unwrap_err();
-        assert!(err.contains("nope"), "got: {err}");
+        let batch = make_batch(&[(
+            ent("a"),
+            PrescribedId::astronomical_from_name("ICRF").unwrap(),
+            1,
+        )]);
+        let renamed = Arc::new(Schema::new(vec![
+            id_field("entity_id"),
+            batch.schema().field(1).clone(),
+        ]));
+        let batch = RecordBatch::try_new(renamed, batch.columns().to_vec()).unwrap();
+
+        let err = TransformTree::new().ingest_batch(&batch).unwrap_err();
+        assert!(err.contains("'id' is missing"), "got: {err}");
     }
 
     // -----------------------------------------------------------------------
@@ -1283,27 +1198,21 @@ mod tests {
     fn test_log_batch_round_trip_preserves_history() {
         let mut source = TransformTree::new();
         source
-            .ingest_batch(
-                &make_batch(&[
-                    (
-                        ent("facility"),
-                        PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
-                        100,
-                    ),
-                    (ent("robot"), ent("facility"), 100),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (
+                    ent("facility"),
+                    PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                    100,
+                ),
+                (ent("robot"), ent("facility"), 100),
+            ]))
             .unwrap();
         source
-            .ingest_batch(
-                &make_batch(&[(
-                    ent("robot"),
-                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                    500,
-                )]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(
+                ent("robot"),
+                PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                500,
+            )]))
             .unwrap();
 
         let batch = source.to_log_batch().unwrap();
@@ -1338,20 +1247,14 @@ mod tests {
         // Re-syncing with a peer is the expected federation pattern.
         let mut source = TransformTree::new();
         source
-            .ingest_batch(
-                &make_batch(&[(ent("robot"), ent("facility"), 100)]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(ent("robot"), ent("facility"), 100)]))
             .unwrap();
         source
-            .ingest_batch(
-                &make_batch(&[(
-                    ent("robot"),
-                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                    500,
-                )]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(
+                ent("robot"),
+                PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                500,
+            )]))
             .unwrap();
         let batch = source.to_log_batch().unwrap();
 
@@ -1373,22 +1276,19 @@ mod tests {
     fn test_merge_log_batch_keeps_distinct_events_that_look_similar() {
         let mut source = TransformTree::new();
         source
-            .ingest_batch(
-                &make_batch(&[
-                    (
-                        ent("robot"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        100,
-                    ),
-                    (ent("robot"), ent("truck"), 200),
-                    (
-                        ent("robot"),
-                        PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                        300,
-                    ),
-                ]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[
+                (
+                    ent("robot"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    100,
+                ),
+                (ent("robot"), ent("truck"), 200),
+                (
+                    ent("robot"),
+                    PrescribedId::astronomical_from_name("ICRF").unwrap(),
+                    300,
+                ),
+            ]))
             .unwrap();
 
         let mut dest = TransformTree::new();
@@ -1404,10 +1304,10 @@ mod tests {
     #[test]
     fn test_merge_log_batch_rejects_cycle() {
         let mut a = TransformTree::new();
-        a.ingest_batch(&make_batch(&[(ent("A"), ent("B"), 100)]), "entity_id")
+        a.ingest_batch(&make_batch(&[(ent("A"), ent("B"), 100)]))
             .unwrap();
         let mut b = TransformTree::new();
-        b.ingest_batch(&make_batch(&[(ent("B"), ent("A"), 100)]), "entity_id")
+        b.ingest_batch(&make_batch(&[(ent("B"), ent("A"), 100)]))
             .unwrap();
 
         let err = a.merge_log_batch(&b.to_log_batch().unwrap()).unwrap_err();
@@ -1423,27 +1323,21 @@ mod tests {
     #[test]
     fn test_merge_log_batch_out_of_order_does_not_roll_back() {
         let mut tree = TransformTree::new();
-        tree.ingest_batch(
-            &make_batch(&[(
-                ent("robot"),
-                PrescribedId::astronomical_from_name("ICRF").unwrap(),
-                500,
-            )]),
-            "entity_id",
-        )
+        tree.ingest_batch(&make_batch(&[(
+            ent("robot"),
+            PrescribedId::astronomical_from_name("ICRF").unwrap(),
+            500,
+        )]))
         .unwrap();
 
         // A backfilled event older than what we already know.
         let mut other = TransformTree::new();
         other
-            .ingest_batch(
-                &make_batch(&[(
-                    ent("robot"),
-                    PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
-                    100,
-                )]),
-                "entity_id",
-            )
+            .ingest_batch(&make_batch(&[(
+                ent("robot"),
+                PrescribedId::astronomical_from_name("IAU_EARTH").unwrap(),
+                100,
+            )]))
             .unwrap();
         tree.merge_log_batch(&other.to_log_batch().unwrap())
             .unwrap();

@@ -648,11 +648,9 @@ impl FlightService for SolocFlightService {
                 let body: SaveLedgerBody = serde_json::from_slice(&action.body).map_err(|e| {
                     Status::invalid_argument(format!("invalid load_ledger body: {e}"))
                 })?;
-                let mut new_ledger = soloc_ledger::ledger::Ledger::load_ipc(
-                    std::path::Path::new(&body.path),
-                    &self.state.id_column,
-                )
-                .map_err(|e| Status::internal(format!("load_ledger failed: {e}")))?;
+                let mut new_ledger =
+                    soloc_ledger::ledger::Ledger::load_ipc(std::path::Path::new(&body.path))
+                        .map_err(|e| Status::internal(format!("load_ledger failed: {e}")))?;
                 // A replaced ledger keeps the configured limit, or a reload would lift it.
                 new_ledger
                     .set_memory_limit(self.state.memory_limit)
@@ -821,15 +819,7 @@ mod tests {
 
     /// [`make_service`] with `storage.memory_limit` set to `memory_limit`.
     async fn make_limited_service(memory_limit: Option<usize>) -> SolocFlightService {
-        let state = ServerState::new(
-            Almanac::default(),
-            None,
-            None,
-            None,
-            "entity_id".to_string(),
-            memory_limit,
-        )
-        .await;
+        let state = ServerState::new(Almanac::default(), None, None, None, memory_limit).await;
         SolocFlightService::new(Arc::new(state))
     }
 
@@ -1032,11 +1022,9 @@ mod tests {
     #[tokio::test]
     async fn test_load_ledger_keeps_the_memory_limit() {
         let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
-        let mut full = soloc_ledger::ledger::Ledger::new(
-            &soloc_ledger::schemas::entity::entity_schema(),
-            "entity_id",
-        )
-        .unwrap();
+        let mut full =
+            soloc_ledger::ledger::Ledger::new(&soloc_ledger::schemas::entity::entity_schema())
+                .unwrap();
         for t in 0..200 {
             full.append(entity_rows(demo("bot"), earth, 1.0, t..t + 1))
                 .unwrap();
@@ -1162,8 +1150,7 @@ mod tests {
     #[ignore = "requires DE440s ephemeris (~150 MB download on first run, then cached)"]
     async fn test_query_orbits_replies_with_orbit_schema_ipc() {
         let almanac = anise::prelude::MetaAlmanac::latest().unwrap();
-        let state =
-            ServerState::new(almanac, None, None, None, "entity_id".to_string(), None).await;
+        let state = ServerState::new(almanac, None, None, None, None).await;
         let service = SolocFlightService::new(Arc::new(state));
         let body = r#"{"orbits": [
             {"body": {"ephemeris_id": 399, "orientation_id": 399}},

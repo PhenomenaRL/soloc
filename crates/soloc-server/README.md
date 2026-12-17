@@ -38,7 +38,8 @@ flowchart LR
 
 On startup the server loads its ledger from a local path or object-store URL (falling back to an
 empty ledger); on `SIGTERM` it drains in-flight work and persists. Configuration is read from
-`$SOLOC_CONFIG`, then `./config.toml`, then sensible in-memory defaults:
+`$SOLOC_CONFIG`, then `./config.toml`, then sensible in-memory defaults. A config file that
+cannot be read or parsed, including an unknown `[storage]` key, stops startup.
 
 ```toml
 # config.toml
@@ -50,7 +51,6 @@ max_message_size = 67108864               # bytes per gRPC message, each way; de
 # ledger_url (s3:// gs:// az:// file://) takes priority over ledger_path.
 ledger_path = "/var/data/ledger.arrows"
 # schema_path = "/var/data/schema.arrow"   # optional zero-row IPC schema for a fresh ledger
-id_column = "entity_id"
 # memory_limit = "5GB"   # optional: evict the oldest rows past this, keeping each entity's latest
 
 [ephemeris]

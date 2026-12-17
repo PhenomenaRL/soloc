@@ -640,7 +640,7 @@ fn main() -> Result<(), String> {
     // Reload the file and re-derive topology from rows alone. Every body and demo entity
     // contributes one event for its first parent, and the two scripted re-parents add one
     // each.
-    let reloaded = Ledger::load_ipc(&out_path, "entity_id")?;
+    let reloaded = Ledger::load_ipc(&out_path)?;
     let topo = reloaded.export_topology()?;
     let expected_events = BODIES.len() + 5 /* demo entities */ + 2 /* re-parents */;
     if topo.num_rows() != expected_events {

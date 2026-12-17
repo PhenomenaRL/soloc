@@ -11,7 +11,7 @@
 //!
 //! # Semantics: Target vs. Observer
 //!
-//! * **Target** (`entity_id`): The entity whose state is being described.
+//! * **Target** (`id`): The entity whose state is being described.
 //! * **Observer** (`spacetimestamp.source_id`): The entity or system that generated
 //!   the measurement or prediction.
 
@@ -38,9 +38,6 @@ impl SpaceTimestampSchema for EntitySchema {
     fn schema() -> SchemaRef {
         entity_schema()
     }
-    fn id_column() -> &'static str {
-        "entity_id"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -64,7 +61,7 @@ pub fn entity_schema() -> SchemaRef {
 
     Arc::new(Schema::new(vec![
         // Prescribed entity identity: minted.
-        id_field("entity_id"),
+        id_field("id"),
         // Embed the sts_schema fields as a single Struct column
         Field::new(
             "spacetimestamp",
@@ -248,11 +245,11 @@ mod tests {
         let schema = entity_schema();
         assert_eq!(schema.fields().len(), 8);
 
-        let entity_id = schema.field_with_name("entity_id").unwrap();
+        let id = schema.field_with_name("id").unwrap();
         assert_eq!(
-            entity_id,
-            &crate::identity::id_field("entity_id"),
-            "entity_id must be built by id_field"
+            id,
+            &crate::identity::id_field("id"),
+            "id must be built by id_field"
         );
 
         let sts = schema.field_with_name("spacetimestamp").unwrap();
@@ -275,7 +272,7 @@ mod tests {
     #[test]
     fn test_entity_schema_impl() {
         let schema = EntitySchema::schema();
-        assert_eq!(EntitySchema::id_column(), "entity_id");
+        assert!(schema.field_with_name("id").is_ok());
         assert!(schema.field_with_name("spacetimestamp").is_ok());
     }
 

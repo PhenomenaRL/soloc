@@ -4,13 +4,8 @@ use arrow::datatypes::SchemaRef;
 
 /// Marker trait for batched Arrow schemas that embed `spacetimestamp` schema.
 ///
-/// Implementors define the full Arrow schema (which must embed a `spacetimestamp`
-/// struct column).
-///
-/// The identity column indicates the name of the column that holds PrescribedIds for the
-/// parent schema.[`crate::topology::TransformTree`]: topology is derived from
-/// `(id, frame_id, epoch)` triples, so a schema with no identity column can
-/// carry poses but not parenting.
+/// Implementors define the full Arrow schema, which must carry an
+/// [`ID_COLUMN`](crate::identity::ID_COLUMN) and embed a `spacetimestamp` struct column.
 ///
 /// # Example
 ///
@@ -18,8 +13,7 @@ use arrow::datatypes::SchemaRef;
 /// use spacetimestamp::schemas::{SpaceTimestampSchema, entity::EntitySchema};
 ///
 /// let schema = EntitySchema::schema();
-/// let id_column = EntitySchema::id_column();
-/// assert_eq!(id_column, "entity_id");
+/// assert!(schema.field_with_name("id").is_ok());
 /// ```
 ///
 /// A `soloc_ledger::ledger::Ledger` can be constructed directly from an implementor via
@@ -28,8 +22,4 @@ use arrow::datatypes::SchemaRef;
 pub trait SpaceTimestampSchema {
     /// Returns the full Arrow schema, which must embed a `"spacetimestamp"` struct column.
     fn schema() -> SchemaRef;
-    /// Name of the entity-identity column, or `""` when this schema has no identity column.
-    fn id_column() -> &'static str {
-        ""
-    }
 }

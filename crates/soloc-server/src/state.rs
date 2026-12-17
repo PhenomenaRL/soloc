@@ -12,7 +12,6 @@ pub struct ServerState {
     /// `az://container/key`, `file:///abs/path`).  When set, takes priority over
     /// `ledger_path` for both load-on-startup and save-on-shutdown.
     pub ledger_url: Option<String>,
-    pub id_column: String,
     /// `storage.memory_limit` in bytes, applied to every ledger the server holds, including
     /// one replaced by the `load_ledger` action.
     pub memory_limit: Option<usize>,
@@ -24,11 +23,10 @@ impl ServerState {
         ledger_path: Option<PathBuf>,
         ledger_url: Option<String>,
         schema_path: Option<PathBuf>,
-        id_column: String,
         memory_limit: Option<usize>,
     ) -> Self {
         let mut ledger = if let Some(ref url) = ledger_url {
-            match object_store_download(url, &id_column).await {
+            match object_store_download(url).await {
                 Ok(l) => {
                     eprintln!("soloc-server: ledger loaded from {url} ({})", describe(&l));
                     l
@@ -38,12 +36,12 @@ impl ServerState {
                         "soloc-server: WARNING — object-store load failed: {e}. \
                          Starting with empty ledger."
                     );
-                    new_empty_ledger(&schema_path, &id_column)
+                    new_empty_ledger(&schema_path)
                 }
             }
         } else {
             let loaded = ledger_path.as_ref().filter(|p| p.exists()).and_then(|p| {
-                match Ledger::load_ipc(p, &id_column) {
+                match Ledger::load_ipc(p) {
                     Ok(l) => {
                         eprintln!(
                             "soloc-server: ledger loaded from {:?} ({})",
@@ -61,7 +59,7 @@ impl ServerState {
                     }
                 }
             });
-            loaded.unwrap_or_else(|| new_empty_ledger(&schema_path, &id_column))
+            loaded.unwrap_or_else(|| new_empty_ledger(&schema_path))
         };
 
         // Stores the limit that took effect, so `load_ledger` never re-applies a refused one.
@@ -86,7 +84,6 @@ impl ServerState {
             almanac: Arc::new(RwLock::new(almanac)),
             ledger_path,
             ledger_url,
-            id_column,
             memory_limit,
         }
     }
@@ -155,10 +152,10 @@ pub fn describe(ledger: &Ledger) -> String {
 }
 
 /// Creates an empty ledger using `schema_path` (if provided) or the default entity schema.
-fn new_empty_ledger(schema_path: &Option<PathBuf>, id_column: &str) -> Ledger {
+fn new_empty_ledger(schema_path: &Option<PathBuf>) -> Ledger {
     if let Some(ref path) = schema_path {
         match spacetimestamp::ipc::read_file_schema(path) {
-            Ok(schema) => match Ledger::new(&schema, id_column) {
+            Ok(schema) => match Ledger::new(&schema) {
                 Ok(l) => {
                     eprintln!("soloc-server: empty ledger created from schema {:?}", path);
                     return l;
@@ -176,12 +173,11 @@ fn new_empty_ledger(schema_path: &Option<PathBuf>, id_column: &str) -> Ledger {
         }
     }
 
-    Ledger::new(&entity_schema(), id_column)
-        .expect("entity_schema is always valid for 'spacetimestamp'/'entity_id'")
+    Ledger::new(&entity_schema()).expect("entity_schema is always a valid ledger schema")
 }
 
 /// Downloads and deserialises a ledger from any object-store URL.
-async fn object_store_download(url_str: &str, id_column: &str) -> Result<Ledger, String> {
+async fn object_store_download(url_str: &str) -> Result<Ledger, String> {
     use object_store::ObjectStoreExt;
 
     let url = url::Url::parse(url_str).map_err(|e| format!("invalid object-store URL: {e}"))?;
@@ -196,7 +192,7 @@ async fn object_store_download(url_str: &str, id_column: &str) -> Result<Ledger,
         .await
         .map_err(|e| format!("object-store read bytes failed: {e}"))?;
 
-    Ledger::load_ipc_from_bytes(&bytes, id_column)
+    Ledger::load_ipc_from_bytes(&bytes)
 }
 
 /// Uploads pre-serialised ledger bytes to any object-store URL.

@@ -29,7 +29,7 @@ fn earth() -> PrescribedId {
     PrescribedId::astronomical_from_name("Earth").expect("Earth is a frame anise recognises")
 }
 
-/// `(entity_id, parent_frame, position_km)` for the three-deep chain under test.
+/// `(id, parent_frame, position_km)` for the three-deep chain under test.
 ///
 /// Each pose is expressed in its parent's frame, so composing the chain must yield
 /// `[1000, 20, 3]` km for the robot in the Earth frame.
@@ -122,7 +122,7 @@ fn build_validate_derive_topology_and_transform_without_a_ledger() {
     // 2. Derive topology straight from the rows. No registration step, no ledger.
     let mut tree = TransformTree::new();
     let outcome = tree
-        .ingest_batch(&batch, "entity_id")
+        .ingest_batch(&batch)
         .expect("topology should derive from an entity batch");
     assert_eq!(
         outcome.events.len(),
@@ -216,7 +216,7 @@ fn typos_and_abstract_frames_are_rejected_without_a_ledger() {
     let batch = builder.flush();
 
     let mut tree = TransformTree::new();
-    let err = tree.ingest_batch(&batch, "entity_id").unwrap_err();
+    let err = tree.ingest_batch(&batch).unwrap_err();
     assert!(
         err.contains(&source.to_string()),
         "error should name the offending id: {err}"

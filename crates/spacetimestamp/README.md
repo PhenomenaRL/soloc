@@ -42,7 +42,7 @@ column named `spacetimestamp` and adds the physical state of a tracked entity.
 
 | Field | Arrow type | |
 |---|---|---|
-| `entity_id` | `FixedSizeBinary(16)` · `arrow.uuid` | the **target** being described (the pose's `source_id` is the **observer**) |
+| `id` | `FixedSizeBinary(16)` · `arrow.uuid` | the **target** being described (the pose's `source_id` is the **observer**) |
 | `spacetimestamp` | `Struct(<11 fields above>)` | the pose |
 | `velocity` / `angular_velocity` / `acceleration` | `FixedSizeList(3, f64)` *(nullable)* | m/s · rad/s · m/s² |
 | `mass_kg` | `Float64` *(nullable)* | physical mass |
@@ -52,20 +52,20 @@ column named `spacetimestamp` and adds the physical state of a tracked entity.
 ## Extending the schema
 
 Define your own top-level schema by implementing the `SpaceTimestampSchema` trait. The only rules
-are that it must embed a `spacetimestamp` struct column and define an id_column that works with the Identity system (see below).
+are that it must embed a `spacetimestamp` struct column and carry a non-nullable `id` column
+(`ID_COLUMN`) that works with the Identity system (see below).
 
 ```rust
 use spacetimestamp::schemas::SpaceTimestampSchema;
 
 impl SpaceTimestampSchema for MySchema {
-    fn schema() -> arrow::datatypes::SchemaRef { /* embed sts_schema()'s fields + your own */ }
-    fn id_column() -> &'static str { "entity_id" }   // "" if there is no id column
+    fn schema() -> arrow::datatypes::SchemaRef { /* id_field("id") + sts_schema()'s fields + your own */ }
 }
 ```
 
 The whole topology/ledger machinery is generic over any implementor
-(`Ledger::for_schema::<MySchema>()`), and `validate_sts_schema` checks the embedded struct without
-constraining your additions.
+(`Ledger::for_schema::<MySchema>()`), and `validate_sts_schema` / `validate_id_schema` check the
+embedded struct and the id without constraining your additions.
 
 ### Vocabularies (self-describing codes)
 
@@ -173,7 +173,7 @@ and the name registry. Both are **idempotent, all-or-nothing, and replayable**:
 - **Names** — `NameRegistry::to_batch` / `merge_batch` (each row re-verified against the mint, so a
   peer cannot assert a binding an id does not hash to).
 
-The pose *data* itself, `current_state`, spatiotemporal queries, and `entity_id` subsetting,
+The pose *data* itself, `current_state`, spatiotemporal queries, and `id` subsetting,
 federates one level up in [`soloc-ledger`](../soloc-ledger/). A peer that receives an exported log
 gets **structure only**; poses stay with their owner.
 

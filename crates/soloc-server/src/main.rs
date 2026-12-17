@@ -63,7 +63,8 @@ fn default_bind() -> String {
 /// When omitted the server runs entirely in memory and all data is lost on shutdown.
 ///
 /// `ledger_url` takes priority over `ledger_path` when both are set.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct StorageConfig {
     /// Object-store URL for the ledger, e.g.:
     ///   `s3://my-bucket/soloc/ledger.arrows`
@@ -80,31 +81,10 @@ struct StorageConfig {
     /// Ignored when an existing ledger is loaded (schema comes from the IPC file).
     /// When absent and no existing ledger is found, defaults to the standard entity schema.
     schema_path: Option<String>,
-    /// Name of the entity-identity column. Default: `"entity_id"`.
-    #[serde(default = "default_id_column")]
-    id_column: String,
     /// Cap on the ledger's resident memory, e.g. `"5GB"`, `"512MiB"` or `"1000000"` (bytes).
     /// When over it, the oldest rows are evicted for good, except each entity's latest row.
-    /// Needs a non-empty `id_column`. Absent: every row is kept.
+    /// Absent: every row is kept.
     memory_limit: Option<String>,
-}
-
-// Written out rather than derived: a derived Default would leave `id_column` empty whenever
-// there is no `[storage]` table, since `default_id_column` only applies when one is parsed.
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            ledger_url: None,
-            ledger_path: None,
-            schema_path: None,
-            id_column: default_id_column(),
-            memory_limit: None,
-        }
-    }
-}
-
-fn default_id_column() -> String {
-    "entity_id".to_string()
 }
 
 /// The units [`parse_byte_size`] accepts, matched case-insensitively.
@@ -159,26 +139,21 @@ struct EphemerisConfig {
     kernels: Vec<String>,
 }
 
-/// Loads config from (in order): `$SOLOC_CONFIG`, `./config.toml`, or returns defaults.
-fn load_config() -> Config {
+/// Loads config from `$SOLOC_CONFIG` or `./config.toml`, or returns defaults when there is no
+/// file. A file that exists but cannot be read or parsed is an error.
+fn load_config() -> Result<Config, String> {
     let path = std::env::var("SOLOC_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("config.toml"));
 
-    if path.exists() {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(cfg) => {
-                    eprintln!("soloc-server: loaded config from {:?}", path);
-                    return cfg;
-                }
-                Err(e) => eprintln!("soloc-server: WARNING — failed to parse {:?}: {e}", path),
-            },
-            Err(e) => eprintln!("soloc-server: WARNING — failed to read {:?}: {e}", path),
-        }
+    if !path.exists() {
+        return Ok(Config::default());
     }
-
-    Config::default()
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path:?}: {e}"))?;
+    let cfg = toml::from_str(&text).map_err(|e| format!("failed to parse {path:?}: {e}"))?;
+    eprintln!("soloc-server: loaded config from {:?}", path);
+    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +215,7 @@ fn load_almanac(cfg: &EphemerisConfig) -> Almanac {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = load_config();
+    let cfg = load_config()?;
 
     let addr = cfg.server.bind.parse()?;
     let almanac = load_almanac(&cfg.ephemeris);
@@ -248,7 +223,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ledger_path = cfg.storage.ledger_path.map(PathBuf::from);
     let ledger_url = cfg.storage.ledger_url;
     let schema_path = cfg.storage.schema_path.map(PathBuf::from);
-    let id_column = cfg.storage.id_column;
     let memory_limit = cfg
         .storage
         .memory_limit
@@ -258,15 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("storage.memory_limit: {e}"))?;
 
     let state = Arc::new(
-        ServerState::new(
-            almanac,
-            ledger_path,
-            ledger_url,
-            schema_path,
-            id_column,
-            memory_limit,
-        )
-        .await,
+        ServerState::new(almanac, ledger_path, ledger_url, schema_path, memory_limit).await,
     );
     let service = SolocFlightService::new(state.clone());
 
@@ -294,15 +260,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    /// With no config file, or one with no `[storage]` table, the ledger must still be keyed
-    /// by `entity_id`; an empty id column collapses `current_state` and entity frames.
-    #[test]
-    fn test_id_column_defaults_without_a_storage_table() {
-        assert_eq!(Config::default().storage.id_column, "entity_id");
-        let parsed: Config = toml::from_str("[server]\nbind = \"127.0.0.1:1\"").unwrap();
-        assert_eq!(parsed.storage.id_column, "entity_id");
-    }
-
     /// The message size defaults the same way whether `[server]` is absent or present
     /// without the key, and a configured value is read.
     #[test]
@@ -315,10 +272,19 @@ mod tests {
         assert_eq!(parsed.server.max_message_size, 1024);
     }
 
+    /// A removed or misspelt `[storage]` key is an error naming it, not silently ignored.
+    #[test]
+    fn test_storage_rejects_unknown_keys() {
+        let err = toml::from_str::<Config>("[storage]\nid_column = \"entity_id\"")
+            .err()
+            .expect("an unknown [storage] key must not parse");
+        assert!(err.to_string().contains("id_column"), "{err}");
+    }
+
     #[test]
     fn test_memory_limit_is_absent_by_default() {
         assert_eq!(Config::default().storage.memory_limit, None);
-        let parsed: Config = toml::from_str("[storage]\nid_column = \"entity_id\"").unwrap();
+        let parsed: Config = toml::from_str("[storage]\nledger_path = \"l.arrows\"").unwrap();
         assert_eq!(parsed.storage.memory_limit, None);
         let parsed: Config = toml::from_str("[storage]\nmemory_limit = \"5GB\"").unwrap();
         assert_eq!(parsed.storage.memory_limit.as_deref(), Some("5GB"));
