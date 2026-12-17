@@ -1,8 +1,10 @@
 """Python side of the soloc contract: id minting, epoch encoding, batch building, Flight calls."""
 
+import base64
 import hashlib
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -112,7 +114,7 @@ class RowBuffer:
         """`optional` takes the entity columns by name: velocity, mass_kg, dimensions, ..."""
         centuries, ns = to_parts(tai_ns - J2000_IN_TAI_NS[timescale])
         self.rows.append({
-            "entity_id": entity_id,
+            "id": entity_id,
             "spacetimestamp": {
                 "frame_id": frame_id,
                 "units_pos": self.codes["units_pos"][units],
@@ -142,7 +144,7 @@ def wire(id_bytes: bytes) -> dict:
 
 def entity_ids(table: pa.Table) -> list[bytes]:
     """The id column as bytes; pyarrow reads `arrow.uuid` back as `uuid.UUID`."""
-    return [u.bytes for u in table.column("entity_id").to_pylist()]
+    return [u.bytes for u in table.column("id").to_pylist()]
 
 
 def id_bytes(column) -> list[bytes]:
@@ -192,18 +194,19 @@ def registry_ipc(bindings: list[tuple[int, str, str]]) -> bytes:
 
 EXCHANGE_CHUNK_ROWS = 2048
 PUT_CHUNK_ROWS = 65536
+ENTITIES = "entities"  # the sim's table, seeded by config.toml
 
 
 class SolocClient:
     def __init__(self, url: str = "grpc://localhost:50051"):
         self.flight = fl.FlightClient(url)
-        self.schema = self.flight.get_schema(fl.FlightDescriptor.for_path("entities")).schema
+        self.schema = self.flight.get_schema(fl.FlightDescriptor.for_path(ENTITIES)).schema
 
     def buffer(self) -> RowBuffer:
         return RowBuffer(self.schema)
 
-    def put(self, batch: pa.RecordBatch):
-        writer, _ = self.flight.do_put(fl.FlightDescriptor.for_path("entities"), batch.schema)
+    def put(self, batch: pa.RecordBatch, table: str = ENTITIES):
+        writer, _ = self.flight.do_put(fl.FlightDescriptor.for_path(table), batch.schema)
         # Chunked so no message nears the server's `max_message_size` (default 64 MiB).
         writer.write_table(pa.Table.from_batches([batch]), max_chunksize=PUT_CHUNK_ROWS)
         writer.close()
@@ -244,18 +247,48 @@ class SolocClient:
     def _get(self, ticket: dict) -> pa.Table:
         return self.flight.do_get(fl.Ticket(json.dumps(ticket).encode())).read_all()
 
-    def query_all(self) -> pa.Table:
-        """Every stored row, unlike `current_state`, which keeps only the latest per entity."""
-        return self._get({"query_type": "filter"})
+    def query_all(self, table: str = ENTITIES) -> pa.Table:
+        """Every row stored in `table`, unlike `current_state`, which keeps only the latest per
+        entity."""
+        return self._get({"query_type": "filter", "table": table})
+
+    def table_schemas(self) -> dict[str, pa.Schema]:
+        """Table name → schema, from the server's catalog (`list_flights`)."""
+        return {f.descriptor.path[0].decode(): f.schema for f in self.flight.list_flights()}
+
+    def read_all_tables(self) -> dict[str, pa.Table]:
+        """Every stored row, by table name. One read per table, not one snapshot."""
+        return {name: self.query_all(name) for name in self.table_schemas()}
+
+    def add_table(self, name: str, schema: pa.Schema) -> str:
+        encoded = base64.b64encode(schema.serialize().to_pybytes()).decode()
+        return self.action("add_table", {"name": name, "schema": encoded})
+
+    def merge_ledger_dir(self, path: Path):
+        """Appends a saved ledger directory on this machine, adding the tables the server lacks.
+        The `merge_ledger` action does the same for a directory on the server's machine."""
+        path = Path(path)
+        for name in pa.ipc.open_file(path / "manifest.arrow").read_all().column("table").to_pylist():
+            rows = pa.ipc.open_file(pa.memory_map(str(path / "tables" / f"{name}.arrow"))).read_all()
+            # The shape is the contract: a same-shape table may have another name here.
+            target = next((n for n, s in self.table_schemas().items() if s.equals(rows.schema)), None)
+            if target is None:
+                self.add_table(name, rows.schema)
+                target = name
+            for batch in rows.to_batches():
+                self.put(batch, target)
+        names = path / "names.arrow"
+        if names.exists():
+            self.action("import_names", names.read_bytes())
 
     def is_empty(self) -> bool:
         return self.query_all().num_rows == 0
 
     def current_state(self, entity_ids: list[bytes] | None = None,
-                      not_before_tai_ns: int | None = None) -> pa.Table:
+                      not_before_tai_ns: int | None = None, table: str = ENTITIES) -> pa.Table:
         """`not_before_tai_ns` (J2000 TAI ns) drops older rows; the server's default keeps the
         last hour before the newest row."""
-        ticket = {"query_type": "current_state"}
+        ticket = {"query_type": "current_state", "table": table}
         if entity_ids is not None:
             ticket["entity_ids"] = [wire(i) for i in entity_ids]
         if not_before_tai_ns is not None:

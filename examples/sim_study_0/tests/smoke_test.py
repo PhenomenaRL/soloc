@@ -70,7 +70,7 @@ def main():
 
     # -- schema and ids --------------------------------------------------------------------
     names = client.schema.names
-    check("get_schema", names[:2] == ["entity_id", "spacetimestamp"], ", ".join(names))
+    check("get_schema", names[:2] == ["id", "spacetimestamp"], ", ".join(names))
 
     vectors = [
         (mint(KIND_SOLOC, "acme.com", "truck_A"), "70591c8b9b2b81edb6314748930a1713"),
@@ -168,14 +168,22 @@ def main():
           f"{quat}")
 
     # -- save_ledger -> load_ledger round trip ---------------------------------------------
-    path = HERE / "out" / "smoke.arrow"
+    path = HERE / "out" / "smoke"
     path.parent.mkdir(exist_ok=True)
     n = client.query_all().num_rows
     print("      " + client.action("save_ledger", {"path": str(path)}))
     print("      " + client.action("load_ledger", {"path": str(path)}))
-    names_file = path.with_name(path.name + ".names.arrow")
+    names_file = path / "names.arrow"
     check("save_ledger -> load_ledger round trip", client.query_all().num_rows == n and names_file.exists(),
-          f"{n} rows, names sibling {'present' if names_file.exists() else 'missing'}")
+          f"{n} rows, names.arrow {'present' if names_file.exists() else 'missing'}")
+
+    # -- tables: the catalog, an identical re-add, a client-side merge (appends, so rows double) --
+    client.add_table("entities", client.schema)
+    tables = {name: t.num_rows for name, t in client.read_all_tables().items()}
+    check("read_all_tables after an identical add_table", tables == {"entities": n}, str(tables))
+    client.merge_ledger_dir(path)
+    merged = client.query_all().num_rows
+    check("merge_ledger_dir appends every row", merged == 2 * n, f"{n} + {n} → {merged} rows")
 
     print(f"\n{results.count(True)}/{len(results)} passed")
     sys.exit(0 if all(results) else 1)
