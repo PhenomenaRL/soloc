@@ -36,8 +36,9 @@ flowchart LR
   kernels -.mounted.-> server
 ```
 
-On startup the server loads its ledger from a local path or object-store URL (falling back to an
-empty ledger); on `SIGTERM` it drains in-flight work and persists. Configuration is read from
+On startup the server loads its saved ledger from a local directory or object-store prefix (a
+saved ledger that fails to load stops startup); with nothing saved yet it starts from
+`[[storage.tables]]`. On `SIGTERM` it drains in-flight work and persists. Configuration is read from
 `$SOLOC_CONFIG`, then `./config.toml`, then sensible in-memory defaults. A config file that
 cannot be read or parsed, including an unknown `[storage]` key, stops startup.
 
@@ -50,8 +51,13 @@ max_message_size = 67108864               # bytes per gRPC message, each way; de
 [storage]
 # ledger_url (s3:// gs:// az:// file://) takes priority over ledger_path.
 ledger_path = "/var/data/ledger"           # a directory: manifest.arrow, names.arrow, tables/
-# schema_path = "/var/data/schema.arrow"   # optional zero-row IPC schema for a fresh ledger
 # memory_limit = "5GB"   # optional: evict the oldest rows past this, keeping each entity's latest
+
+# Tables a fresh ledger starts with (ignored once a ledger is saved; add more with `add_table`).
+# Each gives `builtin` (entity, pose, temperature) or `schema` (a zero-row IPC file).
+[[storage.tables]]
+name = "entities"
+builtin = "entity"
 
 [ephemeris]
 kernels = ["/path/to/de440s.bsp", "/path/to/pck11.pca"]
@@ -62,7 +68,7 @@ Kernels resolve in order: the `kernels` list, then `SOLOC_KERNEL_PATHS` (colon-s
 server still starts, but astronomical transforms will fail.
 
 ```bash
-# Zero-config: in-memory ledger, entity schema, bound to 0.0.0.0:50051
+# Zero-config: in-memory ledger with no tables, bound to 0.0.0.0:50051
 cargo run --release -p soloc-server
 
 # With kernels mounted (no network at runtime)
@@ -76,20 +82,32 @@ Any Arrow Flight client works. Here is `pyarrow.flight`:
 
 ```python
 import pyarrow.flight as fl
+import base64
 import json
 
 client = fl.FlightClient("grpc://localhost:50051")
 
-# Push observations. There is no frame-registration step: a frame exists the moment a row
-# declares it, and the server derives the parent edge from the data. Cycles and unreachable
-# parent frames are rejected at append time.
-writer, _ = client.do_put(fl.FlightDescriptor.for_path(["obs"]), batch.schema)
+# The catalog: one flight per table, with its schema and a ticket for all its rows.
+for info in client.list_flights():
+    print(info.descriptor.path, info.schema)
+
+# Add a table (a no-op if it already exists with this schema).
+body = {"name": "entities", "schema": base64.b64encode(batch.schema.serialize()).decode()}
+client.do_action(fl.Action("add_table", json.dumps(body).encode()))
+
+# Push observations. Rows go to the table of their schema; a path, if given, must name it.
+# There is no frame-registration step: a frame exists the moment a row declares it, and the
+# server derives the parent edge from the data. Cycles and unreachable parent frames are
+# rejected at append time.
+writer, _ = client.do_put(fl.FlightDescriptor.for_path("entities"), batch.schema)
 writer.write_batch(batch)
 writer.close()
 
-# "Where is everything now?", restricted to specific entities. Ids may be given as the
-# (authority, name) they mint from, an astronomical (ephemeris_id, orientation_id) pair, or raw hex.
+# "Where is everything now?" in one table, restricted to specific entities. Ids may be given
+# as the (authority, name) they mint from, an astronomical (ephemeris_id, orientation_id) pair,
+# or raw hex. Every ticket names its table.
 ticket = fl.Ticket(json.dumps({
+    "table": "entities",
     "query_type": "current_state",
     "entity_ids": [
         {"authority": "acme.com", "name": "radar_boresight"},

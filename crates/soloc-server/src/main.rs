@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anise::almanac::metaload::MetaAlmanac;
 use anise::almanac::Almanac;
+use arrow::datatypes::SchemaRef;
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 use tonic::transport::Server;
@@ -76,14 +77,56 @@ struct StorageConfig {
     ledger_url: Option<String>,
     /// Local directory for the ledger's files. Used when `ledger_url` is not set.
     ledger_path: Option<String>,
-    /// Path to a zero-row Arrow IPC file that defines the schema for a fresh ledger.
-    /// Ignored when an existing ledger is loaded (schema comes from the IPC file).
-    /// When absent and no existing ledger is found, defaults to the standard entity schema.
-    schema_path: Option<String>,
+    /// Tables a fresh ledger starts with (`[[storage.tables]]`). Applied only when no saved
+    /// ledger exists; after that the saved ledger defines its tables, and more are added with
+    /// the `add_table` action. Absent: the ledger starts with no tables.
+    #[serde(default)]
+    tables: Vec<TableConfig>,
     /// Cap on the ledger's resident memory, e.g. `"5GB"`, `"512MiB"` or `"1000000"` (bytes).
     /// When over it, the oldest rows are evicted for good, except each entity's latest row.
     /// Absent: every row is kept.
     memory_limit: Option<String>,
+}
+
+/// One `[[storage.tables]]` entry: a name and exactly one of `schema` or `builtin`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableConfig {
+    name: String,
+    /// Path to a zero-row Arrow IPC file holding the schema (e.g. a saved table file).
+    schema: Option<String>,
+    /// A first-party schema: `entity`, `pose` or `temperature`.
+    builtin: Option<String>,
+}
+
+impl TableConfig {
+    /// The table's name and schema, read from its file or looked up among the built-ins.
+    fn resolve(&self) -> Result<(String, SchemaRef), String> {
+        let schema = match (&self.schema, &self.builtin) {
+            (Some(path), None) => spacetimestamp::ipc::read_file_schema(Path::new(path))?,
+            (None, Some(name)) => builtin_schema(name)?,
+            _ => {
+                return Err(format!(
+                    "table '{}': give exactly one of `schema` or `builtin`",
+                    self.name
+                ));
+            }
+        };
+        Ok((self.name.clone(), schema))
+    }
+}
+
+/// The first-party schema called `name`.
+fn builtin_schema(name: &str) -> Result<SchemaRef, String> {
+    use soloc_ledger::schemas::{entity, pose, temperature};
+    match name {
+        "entity" => Ok(entity::entity_schema()),
+        "pose" => Ok(pose::pose_schema()),
+        "temperature" => Ok(temperature::temperature_schema()),
+        other => Err(format!(
+            "unknown builtin schema '{other}'; builtins: entity, pose, temperature"
+        )),
+    }
 }
 
 /// The units [`parse_byte_size`] accepts, matched case-insensitively.
@@ -224,7 +267,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(LedgerStore::parse)
         .transpose()
         .map_err(|e| format!("storage.ledger_url: {e}"))?;
-    let schema_path = cfg.storage.schema_path.map(PathBuf::from);
+    let seed_tables = (cfg.storage.tables.iter())
+        .map(TableConfig::resolve)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("storage.tables: {e}"))?;
     let memory_limit = cfg
         .storage
         .memory_limit
@@ -238,10 +284,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             almanac,
             ledger_path,
             ledger_store,
-            schema_path,
+            &seed_tables,
             memory_limit,
         )
-        .await,
+        .await?,
     );
     let service = SolocFlightService::new(state.clone());
 
@@ -288,6 +334,38 @@ mod tests {
             .err()
             .expect("an unknown [storage] key must not parse");
         assert!(err.to_string().contains("id_column"), "{err}");
+    }
+
+    /// `[[storage.tables]]` entries resolve from a built-in or a schema file, and need
+    /// exactly one of the two.
+    #[test]
+    fn test_storage_tables_resolve() {
+        let schema_file = std::env::temp_dir().join("soloc_server_config_schema.arrow");
+        let temperatures = soloc_ledger::schemas::temperature::temperature_schema();
+        spacetimestamp::ipc::write_file(&schema_file, &[], &temperatures).unwrap();
+
+        let toml = format!(
+            "[[storage.tables]]\nname = \"entities\"\nbuiltin = \"entity\"\n\
+             [[storage.tables]]\nname = \"temperatures\"\nschema = \"{}\"\n",
+            schema_file.display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let tables: Vec<(String, SchemaRef)> = (cfg.storage.tables.iter())
+            .map(|t| t.resolve().unwrap())
+            .collect();
+        assert_eq!(tables[0].0, "entities");
+        assert_eq!(tables[0].1, soloc_ledger::schemas::entity::entity_schema());
+        assert_eq!(tables[1].1, temperatures);
+        std::fs::remove_file(&schema_file).ok();
+
+        for bad in [
+            "[[storage.tables]]\nname = \"x\"\n",
+            "[[storage.tables]]\nname = \"x\"\nbuiltin = \"entity\"\nschema = \"s.arrow\"\n",
+            "[[storage.tables]]\nname = \"x\"\nbuiltin = \"robot\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.storage.tables[0].resolve().is_err(), "{bad}");
+        }
     }
 
     #[test]

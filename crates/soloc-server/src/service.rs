@@ -9,9 +9,10 @@ use arrow_flight::{
     decode::FlightRecordBatchStream,
     encode::FlightDataEncoderBuilder,
     flight_service_server::{FlightService, FlightServiceServer},
-    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
 };
+use base64::Engine;
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use tonic::{Request, Response, Status, Streaming};
@@ -32,6 +33,15 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 #[derive(Deserialize)]
 struct SaveLedgerBody {
     path: String,
+}
+
+/// The `add_table` action body.
+#[derive(Deserialize)]
+struct AddTableBody {
+    name: String,
+    /// The table's schema as an Arrow IPC schema message, base64-encoded: in Python,
+    /// `base64.b64encode(schema.serialize())`.
+    schema: String,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +211,8 @@ enum QueryType {
 
 #[derive(Deserialize)]
 struct GetTicket {
+    /// The table to read. Required.
+    table: String,
     #[serde(default)]
     time_range_tai_s: Option<[f64; 2]>,
     #[serde(default)]
@@ -270,18 +282,47 @@ fn single_result(
     ))))
 }
 
-/// The schema of the ledger's one table: the server holds exactly one until it serves several.
-fn only_schema(ledger: &Ledger) -> Result<SchemaRef, Status> {
-    let names: Vec<&str> = ledger.table_names().collect();
-    let [name] = names.as_slice() else {
-        return Err(Status::failed_precondition(format!(
-            "the server serves exactly one table, found {names:?}"
-        )));
-    };
-    ledger
-        .schema(name)
-        .cloned()
-        .ok_or_else(|| Status::internal(format!("table '{name}' has no schema")))
+/// The schema of table `name`, or `not_found` listing the tables.
+fn table_schema(ledger: &Ledger, name: &str) -> Result<SchemaRef, Status> {
+    ledger.schema(name).cloned().ok_or_else(|| {
+        let names: Vec<&str> = ledger.table_names().collect();
+        Status::not_found(format!("no table '{name}'; tables: {names:?}"))
+    })
+}
+
+/// The table a descriptor names: a path of exactly one element.
+fn descriptor_table(descriptor: &FlightDescriptor) -> Result<&str, Status> {
+    match descriptor.path.as_slice() {
+        [name] => Ok(name),
+        path => Err(Status::invalid_argument(format!(
+            "the descriptor path must name one table, got {path:?}"
+        ))),
+    }
+}
+
+/// Table `name`'s catalog entry: its descriptor, its schema and a ticket for all its rows.
+fn flight_info(name: &str, schema: &SchemaRef) -> Result<FlightInfo, Status> {
+    let ticket = serde_json::json!({ "table": name }).to_string();
+    Ok(FlightInfo::new()
+        .try_with_schema(schema)
+        .map_err(|e| Status::internal(format!("schema encoding failed: {e}")))?
+        .with_descriptor(FlightDescriptor::new_path(vec![name.to_string()]))
+        .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))))
+}
+
+/// Splits a client's stream into the first message's descriptor and the batches that follow.
+/// The first message is put back when it also carries the schema; a client may send the
+/// descriptor alone (pyarrow does), which the decoder would reject.
+async fn split_descriptor(
+    mut in_stream: Streaming<FlightData>,
+) -> Result<(Option<FlightDescriptor>, FlightRecordBatchStream), Status> {
+    let first = (in_stream.message().await).map_err(|e| Status::internal(e.to_string()))?;
+    let descriptor = first.as_ref().and_then(|f| f.flight_descriptor.clone());
+    let first = first.filter(|f| !f.data_header.is_empty());
+    let first_stream = futures::stream::iter(first.map(Ok::<FlightData, FlightError>));
+    let rest = in_stream.map_err(|e| FlightError::Tonic(Box::new(e)));
+    let batches = FlightRecordBatchStream::new_from_flight_data(first_stream.chain(rest));
+    Ok((descriptor, batches))
 }
 
 /// Read-locks `lock`; a poisoned lock is `internal`, naming `what`.
@@ -371,18 +412,26 @@ impl FlightService for SolocFlightService {
         unimplemented()
     }
 
+    /// The catalog: one entry per table, in creation order.
     async fn list_flights(
         &self,
         _: Request<Criteria>,
     ) -> Result<Response<Self::ListFlightsStream>, Status> {
-        unimplemented()
+        let ledger = read(&self.state.ledger, "ledger")?;
+        let infos: Vec<Result<FlightInfo, Status>> = (ledger.table_names())
+            .map(|name| flight_info(name, &table_schema(&ledger, name)?))
+            .collect();
+        Ok(Response::new(Box::pin(futures::stream::iter(infos))))
     }
 
     async fn get_flight_info(
         &self,
-        _: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        unimplemented()
+        let descriptor = request.into_inner();
+        let name = descriptor_table(&descriptor)?;
+        let schema = table_schema(&*read(&self.state.ledger, "ledger")?, name)?;
+        Ok(Response::new(flight_info(name, &schema)?))
     }
 
     async fn poll_flight_info(
@@ -394,9 +443,11 @@ impl FlightService for SolocFlightService {
 
     async fn get_schema(
         &self,
-        _: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        let schema = only_schema(&*read(&self.state.ledger, "ledger")?)?;
+        let descriptor = request.into_inner();
+        let name = descriptor_table(&descriptor)?;
+        let schema = table_schema(&*read(&self.state.ledger, "ledger")?, name)?;
         let ipc_options = IpcWriteOptions::default();
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &ipc_options))
             .map_err(|e| Status::internal(format!("schema encoding failed: {e}")))?;
@@ -424,13 +475,17 @@ impl FlightService for SolocFlightService {
 
         let (schema, batches) = {
             let ledger = read(&state.ledger, "ledger")?;
+            let schema = table_schema(&ledger, &ticket.table)?;
+            let tables = [ticket.table.as_str()];
             let batches: Vec<RecordBatch> = match ticket.query_type {
-                QueryType::Filter => ledger
-                    .stream_query(&filter, None)
+                QueryType::Filter => (ledger.stream_query(&filter, Some(&tables)))
                     .map_err(Status::invalid_argument)?
-                    .filter_map(|(_, r)| r.ok())
+                    .map(|(_, batch)| batch)
+                    .collect::<Result<Vec<_>, String>>()
+                    .map_err(|e| Status::invalid_argument(format!("filter failed: {e}")))?
+                    .into_iter()
                     .filter(|b| b.num_rows() > 0)
-                    .collect::<Vec<_>>(),
+                    .collect(),
                 QueryType::CurrentState => {
                     let minted: Option<Vec<PrescribedId>> = ticket
                         .entity_ids
@@ -447,7 +502,7 @@ impl FlightService for SolocFlightService {
                         vec![]
                     } else {
                         ledger
-                            .current_state(entity_ids, not_before, None)
+                            .current_state(entity_ids, not_before, Some(&tables))
                             .map_err(|e| Status::internal(format!("current_state failed: {e}")))?
                             .into_iter()
                             .map(|(_, batch)| batch)
@@ -455,7 +510,7 @@ impl FlightService for SolocFlightService {
                     }
                 }
             };
-            (only_schema(&ledger)?, batches)
+            (schema, batches)
         };
 
         // The schema is sent up front so an empty result is still a readable, empty stream.
@@ -474,18 +529,26 @@ impl FlightService for SolocFlightService {
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
         let state = self.state.clone();
-        let in_stream = request
-            .into_inner()
-            .map_err(|e| FlightError::Tonic(Box::new(e)));
-        let mut batch_stream = FlightRecordBatchStream::new_from_flight_data(in_stream);
+        let (descriptor, mut batch_stream) = split_descriptor(request.into_inner()).await?;
+        // Rows route by shape; a descriptor that names a table must name that one.
+        let named = descriptor.filter(|d| !d.path.is_empty());
+        let named = named.as_ref().map(descriptor_table).transpose()?;
 
         while let Some(batch) = batch_stream.next().await {
             let batch = batch.map_err(|e| Status::internal(e.to_string()))?;
+            let mut ledger = write(&state.ledger, "ledger")?;
+            if let (Some(name), Some(routed)) = (named, ledger.table_for(&batch.schema())) {
+                if name != routed {
+                    return Err(Status::invalid_argument(format!(
+                        "the descriptor names table '{name}', but these rows belong in '{routed}'"
+                    )));
+                }
+            }
 
             // Topology is derived from the rows themselves by `Ledger::append`, so the
             // batch is stored as-is. A batch introducing a cycle or an unresolvable parent
             // frame is rejected here.
-            write(&state.ledger, "ledger")?
+            ledger
                 .append(batch)
                 .map_err(|e| Status::invalid_argument(format!("append failed: {e}")))?;
         }
@@ -498,31 +561,13 @@ impl FlightService for SolocFlightService {
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoExchangeStream>, Status> {
         let state = self.state.clone();
-        let mut in_stream = request.into_inner();
-
-        // First message carries the descriptor; it may also contain the IPC schema.
-        let first = in_stream
-            .message()
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::invalid_argument("exchange stream is empty"))?;
-
-        let descriptor = first.flight_descriptor.clone().ok_or_else(|| {
+        let (descriptor, mut batch_stream) = split_descriptor(request.into_inner()).await?;
+        let descriptor = descriptor.ok_or_else(|| {
             Status::invalid_argument("first message must contain a flight_descriptor")
         })?;
         let desc: ExchangeDescriptor = serde_json::from_slice(&descriptor.cmd)
             .map_err(|e| Status::invalid_argument(format!("invalid descriptor JSON: {e}")))?;
         let target = exchange_target(&state, &desc)?;
-
-        // Prepend the first message back when it also carries the schema; a client may send
-        // the descriptor alone (pyarrow does), which the decoder would reject.
-        let first_stream =
-            futures::stream::iter(
-                (!first.data_header.is_empty()).then_some(Ok::<FlightData, FlightError>(first)),
-            );
-        let rest = in_stream.map_err(|e| FlightError::Tonic(Box::new(e)));
-        let mut batch_stream =
-            FlightRecordBatchStream::new_from_flight_data(first_stream.chain(rest));
 
         let mut transformed: Vec<RecordBatch> = Vec::new();
         while let Some(batch) = batch_stream.next().await {
@@ -559,6 +604,18 @@ impl FlightService for SolocFlightService {
             Ok(ActionType {
                 r#type: "save_ledger".to_string(),
                 description: "Persist the ledger to a directory of Arrow IPC files. Body: {path}"
+                    .to_string(),
+            }),
+            Ok(ActionType {
+                r#type: "add_table".to_string(),
+                description: "Add a table. Body: {name, schema: base64 of the IPC-serialized \
+                              schema}. Re-adding the same name and schema is a no-op."
+                    .to_string(),
+            }),
+            Ok(ActionType {
+                r#type: "merge_ledger".to_string(),
+                description: "Merge a ledger directory into the in-memory ledger, appending its \
+                              tables, rows and names. Body: {path}"
                     .to_string(),
             }),
             Ok(ActionType {
@@ -659,6 +716,43 @@ impl FlightService for SolocFlightService {
                     .save_ipc(std::path::Path::new(&body.path))
                     .map_err(|e| Status::internal(format!("save_ledger failed: {e}")))?;
                 single_result(format!("saved {} to {}", describe(&ledger), body.path).into_bytes())
+            }
+
+            "add_table" => {
+                let body: AddTableBody = serde_json::from_slice(&action.body).map_err(|e| {
+                    Status::invalid_argument(format!("invalid add_table body: {e}"))
+                })?;
+                let bytes = (base64::engine::general_purpose::STANDARD.decode(&body.schema))
+                    .map_err(|e| Status::invalid_argument(format!("schema is not base64: {e}")))?;
+                let schema =
+                    arrow::ipc::convert::try_schema_from_ipc_buffer(&bytes).map_err(|e| {
+                        Status::invalid_argument(format!("schema is not an IPC schema: {e}"))
+                    })?;
+                (write(&self.state.ledger, "ledger")?)
+                    .add_table(&body.name, &Arc::new(schema))
+                    .map_err(|e| Status::invalid_argument(format!("add_table failed: {e}")))?;
+                single_result(format!("table '{}' ready", body.name).into_bytes())
+            }
+
+            "merge_ledger" => {
+                let body: SaveLedgerBody = serde_json::from_slice(&action.body).map_err(|e| {
+                    Status::invalid_argument(format!("invalid merge_ledger body: {e}"))
+                })?;
+                let other = Ledger::load_ipc(std::path::Path::new(&body.path))
+                    .map_err(|e| Status::internal(format!("merge_ledger failed: {e}")))?;
+                let mut ledger = write(&self.state.ledger, "ledger")?;
+                ledger.merge(&other).map_err(|e| {
+                    Status::failed_precondition(format!("merge_ledger failed: {e}"))
+                })?;
+                single_result(
+                    format!(
+                        "merged {} from {}; now {}",
+                        describe(&other),
+                        body.path,
+                        describe(&ledger)
+                    )
+                    .into_bytes(),
+                )
             }
 
             "load_ledger" => {
@@ -837,8 +931,24 @@ mod tests {
 
     /// [`make_service`] with `storage.memory_limit` set to `memory_limit`.
     async fn make_limited_service(memory_limit: Option<usize>) -> SolocFlightService {
-        let state = ServerState::new(Almanac::default(), None, None, None, memory_limit).await;
+        let state = ServerState::new(
+            Almanac::default(),
+            None,
+            None,
+            &entity_tables(),
+            memory_limit,
+        )
+        .await
+        .unwrap();
         SolocFlightService::new(Arc::new(state))
+    }
+
+    /// The seed tables of a test server: `entities`, for the entity schema.
+    fn entity_tables() -> Vec<(String, SchemaRef)> {
+        vec![(
+            "entities".to_string(),
+            soloc_ledger::schemas::entity::entity_schema(),
+        )]
     }
 
     /// Drains a DoAction response stream into the single result body it carries.
@@ -911,7 +1021,9 @@ mod tests {
     async fn test_get_schema_decodes_as_a_flight_schema() {
         let service = make_service().await;
         let result = service
-            .get_schema(Request::new(FlightDescriptor::new_path(vec!["x".into()])))
+            .get_schema(Request::new(FlightDescriptor::new_path(vec![
+                "entities".into()
+            ])))
             .await
             .unwrap()
             .into_inner();
@@ -928,8 +1040,8 @@ mod tests {
     async fn test_do_get_on_an_empty_ledger_returns_an_empty_table() {
         let service = make_service().await;
         for ticket in [
-            r#"{"query_type": "filter"}"#,
-            r#"{"query_type": "current_state"}"#,
+            r#"{"table": "entities", "query_type": "filter"}"#,
+            r#"{"table": "entities", "query_type": "current_state"}"#,
         ] {
             let response = service
                 .do_get(Request::new(Ticket {
@@ -1068,6 +1180,367 @@ mod tests {
         assert!(LedgerStore::parse("not a url").is_err());
     }
 
+    /// A server seeded with `entities` and `temperatures`.
+    async fn make_two_table_service() -> SolocFlightService {
+        let mut tables = entity_tables();
+        tables.push((
+            "temperatures".to_string(),
+            soloc_ledger::schemas::temperature::temperature_schema(),
+        ));
+        let state = ServerState::new(Almanac::default(), None, None, &tables, None)
+            .await
+            .unwrap();
+        SolocFlightService::new(Arc::new(state))
+    }
+
+    /// The catalog lists every table with its schema and a ticket naming it; a descriptor
+    /// must name one known table.
+    #[tokio::test]
+    async fn test_catalog_lists_every_table() {
+        let service = make_two_table_service().await;
+        let infos: Vec<FlightInfo> = (service.list_flights(Request::new(Criteria::default())))
+            .await
+            .unwrap()
+            .into_inner()
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        let names: Vec<Vec<String>> = (infos.iter())
+            .map(|i| i.flight_descriptor.clone().unwrap().path)
+            .collect();
+        assert_eq!(names, [vec!["entities"], vec!["temperatures"]]);
+        let temperatures = &infos[1];
+        assert_eq!(
+            Arc::new(temperatures.clone().try_decode_schema().unwrap()),
+            soloc_ledger::schemas::temperature::temperature_schema()
+        );
+        let ticket = &temperatures.endpoint[0].ticket.as_ref().unwrap().ticket;
+        let ticket: serde_json::Value = serde_json::from_slice(ticket).unwrap();
+        assert_eq!(ticket["table"], "temperatures");
+
+        let info = |path: Vec<String>| {
+            service.get_flight_info(Request::new(FlightDescriptor::new_path(path)))
+        };
+        assert_eq!(
+            info(vec!["temperatures".into()])
+                .await
+                .unwrap()
+                .into_inner(),
+            *temperatures
+        );
+        assert_eq!(
+            info(vec!["nope".into()]).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        let err = (service.get_schema(Request::new(FlightDescriptor::new_path(vec![]))))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// A ticket must name a table that exists.
+    #[tokio::test]
+    async fn test_do_get_needs_a_known_table() {
+        let service = make_service().await;
+        let get = |ticket: &'static str| {
+            service.do_get(Request::new(Ticket {
+                ticket: ticket.into(),
+            }))
+        };
+        let code = |r: Result<_, Status>| r.err().map(|s| s.code());
+        assert_eq!(
+            code(get(r#"{"query_type": "filter"}"#).await),
+            Some(tonic::Code::InvalidArgument)
+        );
+        assert_eq!(
+            code(get(r#"{"table": "nope"}"#).await),
+            Some(tonic::Code::NotFound)
+        );
+    }
+
+    /// Puts `batch` with descriptor path `path` over a real connection.
+    async fn put(
+        state: Arc<ServerState>,
+        path: Vec<String>,
+        batch: RecordBatch,
+    ) -> Result<(), Status> {
+        let mut client = serve(SolocFlightService::new(state)).await;
+        let data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .with_flight_descriptor(Some(FlightDescriptor::new_path(path)))
+            .build(futures::stream::iter([Ok(batch)]))
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        client.do_put(futures::stream::iter(data)).await.map(|_| ())
+    }
+
+    /// Rows route by shape; a descriptor that names another table is rejected.
+    #[tokio::test]
+    async fn test_do_put_checks_the_descriptor_path() {
+        let state = make_two_table_service().await.state;
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let rows = || entity_rows(demo("bot"), earth, 1.0, 0..1);
+
+        let err = put(state.clone(), vec!["temperatures".into()], rows())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert!(err.message().contains("'entities'"), "{err}");
+
+        put(state.clone(), vec!["entities".into()], rows())
+            .await
+            .unwrap();
+        put(state.clone(), vec![], rows()).await.unwrap();
+        assert_eq!(state.ledger.read().unwrap().len(), 2);
+    }
+
+    /// `body` for the `add_table` action: the schema as base64 of its IPC schema message.
+    fn add_table_body(name: &str, schema: &SchemaRef) -> Vec<u8> {
+        let mut message = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), schema)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        message.truncate(message.len() - 8); // the stream's end-of-stream marker
+        let schema = base64::engine::general_purpose::STANDARD.encode(message);
+        serde_json::json!({ "name": name, "schema": schema })
+            .to_string()
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn test_add_table_action() {
+        let service = make_service().await;
+        let action = |body: Vec<u8>| {
+            service.do_action(Request::new(Action {
+                r#type: "add_table".to_string(),
+                body: body.into(),
+            }))
+        };
+        let temperatures = soloc_ledger::schemas::temperature::temperature_schema();
+        action_body(
+            action(add_table_body("temperatures", &temperatures))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            service.state.ledger.read().unwrap().schema("temperatures"),
+            Some(&temperatures)
+        );
+
+        let bad = br#"{"name": "x", "schema": "not base64!"}"#.to_vec();
+        let err = action(bad).await.err().unwrap();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// `merge_ledger` appends a saved ledger's tables, rows and names; an entity that would
+    /// land in a second table rejects the merge.
+    #[tokio::test]
+    async fn test_merge_ledger_action() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let mut shared = Ledger::new();
+        shared
+            .add_table("entities", &soloc_ledger::schemas::entity::entity_schema())
+            .unwrap();
+        shared
+            .add_table(
+                "temperatures",
+                &soloc_ledger::schemas::temperature::temperature_schema(),
+            )
+            .unwrap();
+        shared
+            .append(entity_rows(demo("bot"), earth, 1.0, 0..3))
+            .unwrap();
+        shared.register_name(demo("bot"), "demo", "bot").unwrap();
+        let dir = std::env::temp_dir().join("soloc_server_merge_test");
+        shared.save_ipc(&dir).unwrap();
+
+        let service = make_service().await;
+        let merge = || {
+            service.do_action(Request::new(Action {
+                r#type: "merge_ledger".to_string(),
+                body: format!(r#"{{"path": "{}"}}"#, dir.display()).into(),
+            }))
+        };
+        action_body(merge().await.unwrap()).await;
+        {
+            let ledger = service.state.ledger.read().unwrap();
+            assert_eq!(
+                ledger.table_names().collect::<Vec<_>>(),
+                ["entities", "temperatures"]
+            );
+            assert_eq!(ledger.len(), shared.len());
+            assert_eq!(ledger.names().name_of(&demo("bot")), Some(("demo", "bot")));
+        }
+
+        let mut clash = Ledger::new();
+        clash
+            .add_table("poses", &soloc_ledger::schemas::pose::pose_schema())
+            .unwrap();
+        clash.append(pose_row(demo("bot"), earth)).unwrap();
+        clash.save_ipc(&dir).unwrap();
+        let err = merge().await.err().unwrap();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A one-row pose batch placing `id` at the origin of `frame`.
+    fn pose_row(id: PrescribedId, frame: PrescribedId) -> RecordBatch {
+        let entity = entity_rows(id, frame, 0.0, 0..1);
+        let pose = soloc_ledger::schemas::pose::pose_schema();
+        let columns = (pose.fields().iter())
+            .map(|f| entity.column_by_name(f.name()).unwrap().clone())
+            .collect();
+        RecordBatch::try_new(pose, columns).unwrap()
+    }
+
+    /// A one-row temperature batch: `id` `x` km along `frame`'s x axis at `ns`, reading `kelvin`.
+    fn temperature_row(
+        id: PrescribedId,
+        frame: PrescribedId,
+        x: f64,
+        ns: u64,
+        kelvin: f64,
+    ) -> RecordBatch {
+        let entity = entity_rows(id, frame, x, ns..ns + 1);
+        let columns = vec![
+            entity.column_by_name("id").unwrap().clone(),
+            entity.column_by_name("spacetimestamp").unwrap().clone(),
+            Arc::new(arrow::array::Float64Array::from(vec![kelvin])) as arrow::array::ArrayRef,
+        ];
+        let schema = soloc_ledger::schemas::temperature::temperature_schema();
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
+    /// The schema and batches a `do_get` of `ticket` returns.
+    async fn get_rows(
+        state: &Arc<ServerState>,
+        ticket: serde_json::Value,
+    ) -> (SchemaRef, Vec<RecordBatch>) {
+        let response = SolocFlightService::new(state.clone())
+            .do_get(Request::new(Ticket {
+                ticket: ticket.to_string().into(),
+            }))
+            .await
+            .unwrap();
+        let mut decoded = FlightRecordBatchStream::new_from_flight_data(
+            (response.into_inner()).map_err(|e| FlightError::Tonic(Box::new(e))),
+        );
+        let mut batches = Vec::new();
+        while let Some(batch) = decoded.next().await {
+            batches.push(batch.unwrap());
+        }
+        (decoded.schema().unwrap().clone(), batches)
+    }
+
+    /// The rows in `batches`.
+    fn rows(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// Two tables end to end over Flight: rows put into each read back per table, current
+    /// state answers per table, and an exchange places a sensor through entities in the other
+    /// table.
+    #[tokio::test]
+    async fn test_two_tables_end_to_end() {
+        let state = make_two_table_service().await.state;
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let (facility, robot, thermo) = (demo("facility"), demo("robot"), demo("thermo"));
+        let entities = || vec!["entities".to_string()];
+        put(
+            state.clone(),
+            entities(),
+            entity_rows(facility, earth, 0.0, 0..1),
+        )
+        .await
+        .unwrap();
+        put(
+            state.clone(),
+            entities(),
+            entity_rows(robot, facility, 10.0, 0..1),
+        )
+        .await
+        .unwrap();
+        let reading = |ns, kelvin| temperature_row(thermo, robot, 2.0, ns, kelvin);
+        put(
+            state.clone(),
+            vec!["temperatures".into()],
+            reading(0, 290.0),
+        )
+        .await
+        .unwrap();
+        put(state.clone(), vec![], reading(100, 291.0))
+            .await
+            .unwrap();
+
+        let (schema, batches) =
+            get_rows(&state, serde_json::json!({"table": "temperatures"})).await;
+        assert_eq!(
+            schema,
+            soloc_ledger::schemas::temperature::temperature_schema()
+        );
+        assert_eq!(rows(&batches), 2);
+        let (_, batches) = get_rows(&state, serde_json::json!({"table": "entities"})).await;
+        assert_eq!(rows(&batches), 2);
+
+        let ticket = serde_json::json!({"table": "temperatures", "query_type": "current_state"});
+        let (_, batches) = get_rows(&state, ticket).await;
+        assert_eq!(rows(&batches), 1);
+        let kelvin = (batches[0].column_by_name("temperature_k").unwrap().as_any())
+            .downcast_ref::<arrow::array::Float64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(kelvin, 291.0, "the latest reading");
+        let ticket = serde_json::json!({
+            "table": "entities",
+            "query_type": "current_state",
+            "entity_ids": [{"authority": "demo", "name": "robot"}],
+        });
+        assert_eq!(rows(&get_rows(&state, ticket).await.1), 1);
+
+        let cmd = r#"{"target": {"authority": "demo", "name": "facility"}}"#;
+        let placed = exchange(
+            SolocFlightService::new(state.clone()),
+            cmd,
+            reading(100, 291.0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            StsColumns::try_new(&placed[0]).unwrap().position_at(0)[0],
+            12.0
+        );
+    }
+
+    /// Config tables seed only a fresh ledger; a saved ledger keeps its own tables, and one
+    /// that fails to load stops startup.
+    #[tokio::test]
+    async fn test_startup_seeds_only_a_fresh_ledger_and_stops_on_a_failed_load() {
+        let dir = std::env::temp_dir().join("soloc_server_startup_test");
+        std::fs::remove_dir_all(&dir).ok();
+        let mut saved = Ledger::new();
+        saved
+            .add_table("poses", &soloc_ledger::schemas::pose::pose_schema())
+            .unwrap();
+        saved.save_ipc(&dir).unwrap();
+
+        let seed = entity_tables();
+        let start = || ServerState::new(Almanac::default(), Some(dir.clone()), None, &seed, None);
+        let state = start().await.unwrap();
+        let names: Vec<String> = (state.ledger.read().unwrap().table_names())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            names,
+            ["poses"],
+            "config tables are not applied to a saved ledger"
+        );
+
+        std::fs::write(dir.join("manifest.arrow"), b"not arrow").unwrap();
+        assert!(start().await.is_err(), "a failed load must stop startup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `load_ledger` builds a fresh ledger from the directory; it must carry the configured
     /// memory limit, or a reload would silently lift it.
     #[tokio::test]
@@ -1200,7 +1673,9 @@ mod tests {
     #[ignore = "requires DE440s ephemeris (~150 MB download on first run, then cached)"]
     async fn test_query_orbits_replies_with_orbit_schema_ipc() {
         let almanac = anise::prelude::MetaAlmanac::latest().unwrap();
-        let state = ServerState::new(almanac, None, None, None, None).await;
+        let state = ServerState::new(almanac, None, None, &entity_tables(), None)
+            .await
+            .unwrap();
         let service = SolocFlightService::new(Arc::new(state));
         let body = r#"{"orbits": [
             {"body": {"ephemeris_id": 399, "orientation_id": 399}},

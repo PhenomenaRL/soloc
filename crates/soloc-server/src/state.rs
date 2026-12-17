@@ -1,8 +1,8 @@
 use anise::almanac::Almanac;
+use arrow::datatypes::SchemaRef;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use soloc_ledger::ledger::{Ledger, MANIFEST_FILE, NAMES_FILE};
-use soloc_ledger::schemas::entity::entity_schema;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -20,59 +20,44 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Loads the saved ledger from `ledger_store` (or else the `ledger_path` directory), or,
+    /// when nothing is saved yet, starts a fresh ledger with `seed_tables`. A saved ledger that
+    /// fails to load is an error, so a shutdown save can never overwrite it.
     pub async fn new(
         almanac: Almanac,
         ledger_path: Option<PathBuf>,
         ledger_store: Option<LedgerStore>,
-        schema_path: Option<PathBuf>,
+        seed_tables: &[(String, SchemaRef)],
         memory_limit: Option<usize>,
-    ) -> Self {
-        let mut ledger = if let Some(ref store) = ledger_store {
-            match store.load().await {
-                Ok(Some(l)) => {
-                    eprintln!(
-                        "soloc-server: ledger loaded from {} ({})",
-                        store.url,
-                        describe(&l)
-                    );
-                    l
-                }
-                Ok(None) => {
-                    eprintln!(
-                        "soloc-server: no ledger saved at {} yet; starting empty",
-                        store.url
-                    );
-                    new_empty_ledger(&schema_path)
-                }
-                Err(e) => {
-                    eprintln!(
-                        "soloc-server: WARNING — object-store load failed: {e}. \
-                         Starting with empty ledger."
-                    );
-                    new_empty_ledger(&schema_path)
-                }
+    ) -> Result<Self, String> {
+        let saved = match (&ledger_store, ledger_path.as_ref().filter(|p| p.exists())) {
+            (Some(store), _) => (store.load().await)
+                .map_err(|e| format!("loading the ledger from {}: {e}", store.url))?
+                .map(|l| (l, store.url.clone())),
+            (None, Some(dir)) => {
+                let l = Ledger::load_ipc(dir)
+                    .map_err(|e| format!("loading the ledger from {}: {e}", dir.display()))?;
+                Some((l, dir.display().to_string()))
             }
-        } else {
-            let loaded = ledger_path.as_ref().filter(|p| p.exists()).and_then(|p| {
-                match Ledger::load_ipc(p) {
-                    Ok(l) => {
-                        eprintln!(
-                            "soloc-server: ledger loaded from {:?} ({})",
-                            p,
-                            describe(&l)
-                        );
-                        Some(l)
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "soloc-server: WARNING — failed to load ledger from {:?}: {e}",
-                            p
-                        );
-                        None
-                    }
+            (None, None) => None,
+        };
+        let mut ledger = match saved {
+            Some((l, from)) => {
+                eprintln!("soloc-server: ledger loaded from {from} ({})", describe(&l));
+                if !seed_tables.is_empty() {
+                    eprintln!(
+                        "soloc-server: storage.tables not applied: the saved ledger defines its \
+                         tables"
+                    );
                 }
-            });
-            loaded.unwrap_or_else(|| new_empty_ledger(&schema_path))
+                l
+            }
+            None => {
+                let l = seed_ledger(seed_tables)?;
+                let tables: Vec<&str> = l.table_names().collect();
+                eprintln!("soloc-server: no saved ledger; starting with tables {tables:?}");
+                l
+            }
         };
 
         // Stores the limit that took effect, so `load_ledger` never re-applies a refused one.
@@ -92,13 +77,13 @@ impl ServerState {
             }
         };
 
-        Self {
+        Ok(Self {
             ledger: Arc::new(RwLock::new(ledger)),
             almanac: Arc::new(RwLock::new(almanac)),
             ledger_path,
             ledger_store,
             memory_limit,
-        }
+        })
     }
 
     /// Persists the ledger to the configured object store (if set) or the local directory.
@@ -164,36 +149,13 @@ pub fn describe(ledger: &Ledger) -> String {
     )
 }
 
-/// An empty ledger with the server's one table, `entities`, for `schema`.
-fn ledger_with_table(schema: &arrow::datatypes::SchemaRef) -> Result<Ledger, String> {
+/// A fresh ledger with `tables`.
+fn seed_ledger(tables: &[(String, SchemaRef)]) -> Result<Ledger, String> {
     let mut ledger = Ledger::new();
-    ledger.add_table("entities", schema)?;
-    Ok(ledger)
-}
-
-/// Creates an empty ledger using `schema_path` (if provided) or the default entity schema.
-fn new_empty_ledger(schema_path: &Option<PathBuf>) -> Ledger {
-    if let Some(ref path) = schema_path {
-        match spacetimestamp::ipc::read_file_schema(path) {
-            Ok(schema) => match ledger_with_table(&schema) {
-                Ok(l) => {
-                    eprintln!("soloc-server: empty ledger created from schema {:?}", path);
-                    return l;
-                }
-                Err(e) => eprintln!(
-                    "soloc-server: WARNING — schema_path schema is invalid: {e}. \
-                         Falling back to entity schema."
-                ),
-            },
-            Err(e) => eprintln!(
-                "soloc-server: WARNING — failed to read schema_path {:?}: {e}. \
-                 Falling back to entity schema.",
-                path
-            ),
-        }
+    for (name, schema) in tables {
+        (ledger.add_table(name, schema)).map_err(|e| format!("storage.tables: {e}"))?;
     }
-
-    ledger_with_table(&entity_schema()).expect("entity_schema is always a valid ledger schema")
+    Ok(ledger)
 }
 
 /// Where a saved ledger lives in an object store: the store, and the prefix its files go

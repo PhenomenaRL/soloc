@@ -135,6 +135,15 @@ impl Ledger {
     /// `"spacetimestamp"` struct or a valid `id` column, or if it clashes with a table:
     /// the same name with another shape, or the same shape under another name.
     pub fn add_table(&mut self, name: &str, schema: &SchemaRef) -> Result<(), String> {
+        if !self.check_table(name, schema)? {
+            self.tables.push(Table::new(name, schema.clone()));
+        }
+        Ok(())
+    }
+
+    /// Whether table `name` already exists with `schema`'s shape (`false`: it can be added);
+    /// an error for any rule [`Ledger::add_table`] enforces.
+    fn check_table(&self, name: &str, schema: &SchemaRef) -> Result<bool, String> {
         if name.is_empty()
             || !name
                 .bytes()
@@ -147,7 +156,7 @@ impl Ledger {
         Self::validate_schema(schema)?;
         if let Some(table) = self.tables.iter().find(|t| t.name == name) {
             return match same_shape(&table.schema, schema) {
-                true => Ok(()),
+                true => Ok(true),
                 false => Err(format!("table '{name}' already exists with another schema")),
             };
         }
@@ -157,8 +166,7 @@ impl Ledger {
                 table.name
             ));
         }
-        self.tables.push(Table::new(name, schema.clone()));
-        Ok(())
+        Ok(false)
     }
 
     /// The table names, in creation order.
@@ -274,6 +282,12 @@ impl Ledger {
             })
     }
 
+    /// The table a batch of `schema` would be appended to, or `None` if no table has its shape.
+    pub fn table_for(&self, schema: &SchemaRef) -> Option<&str> {
+        let idx = self.route(schema).ok()?;
+        Some(self.tables[idx].name.as_str())
+    }
+
     /// Rejects `segment`, bound for table `idx`, if any of its entities lives in another table.
     fn check_owners(&self, segment: &Segment, idx: usize) -> Result<(), String> {
         let clashes: Vec<(PrescribedId, usize)> = segment
@@ -287,6 +301,13 @@ impl Ledger {
         if clashes.is_empty() {
             return Ok(());
         }
+        let what = format!("in this batch for table '{}'", self.tables[idx].name);
+        Err(self.owner_clash_error(&clashes, &what))
+    }
+
+    /// The error for entities (each with its owning table's index) that already live in
+    /// another table: the first [`CLASHES_SHOWN`] by name, the rest counted.
+    fn owner_clash_error(&self, clashes: &[(PrescribedId, usize)], what: &str) -> String {
         let mut shown: Vec<String> = clashes
             .iter()
             .take(CLASHES_SHOWN)
@@ -301,13 +322,47 @@ impl Ledger {
         if clashes.len() > CLASHES_SHOWN {
             shown.push(format!("and {} more", clashes.len() - CLASHES_SHOWN));
         }
-        Err(format!(
-            "an entity lives in one table; {} in this batch for table '{}' already live in \
-             another: {}",
+        format!(
+            "an entity lives in one table; {} {what} already live in another: {}",
             clashes.len(),
-            self.tables[idx].name,
             shown.join(", ")
-        ))
+        )
+    }
+
+    /// Appends `other` to this ledger: tables this ledger lacks are added, every stored batch
+    /// goes through [`Ledger::append`] table by table, and the names are merged. Rows this
+    /// ledger already holds are stored again.
+    ///
+    /// Before anything changes, every table of `other` must fit (new, or the same name and
+    /// shape), each of its entities must live in the same table here, and its names must
+    /// verify. A later failure (e.g. a frame cycle across the two ledgers) stops the merge, and
+    /// the error says how many batches went in. The memory limit applies as for any append.
+    pub fn merge(&mut self, other: &Ledger) -> Result<(), String> {
+        for table in &other.tables {
+            self.check_table(&table.name, &table.schema)?;
+        }
+        let clashes: Vec<(PrescribedId, usize)> = (other.owner.iter())
+            .filter_map(|(&id, &theirs)| {
+                let mine = *self.owner.get(&id)?;
+                (self.tables[mine].name != other.tables[theirs].name).then_some((id, mine))
+            })
+            .collect();
+        if !clashes.is_empty() {
+            return Err(self.owner_clash_error(&clashes, "entities of the merged ledger"));
+        }
+        self.names.merge_batches(&[other.export_names()?])?;
+
+        let total = other.len();
+        let mut merged = 0;
+        for table in &other.tables {
+            self.add_table(&table.name, &table.schema)?;
+            for batch in table.all_batches() {
+                self.append(batch.clone())
+                    .map_err(|e| format!("merge stopped after {merged} of {total} batches: {e}"))?;
+                merged += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Rebuilds `owner`, `transform_tree` and `latest_pose` from the batches already in `self`.
@@ -2249,6 +2304,187 @@ mod tests {
             assert!(clash.is_err(), "ownership survives the reload");
         }
         remove_saved_ledger(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // merge
+    // -----------------------------------------------------------------------
+
+    /// Merging adds the tables the target lacks, with their rows and names.
+    #[test]
+    fn test_merge_adds_tables_rows_and_names() {
+        let mut shared = make_two_table_ledger();
+        shared
+            .register_name(demo("thermo"), "demo", "thermo")
+            .unwrap();
+        let mut ledger = make_entity_ledger();
+
+        ledger.merge(&shared).unwrap();
+        assert_eq!(
+            ledger.table_names().collect::<Vec<_>>(),
+            ["entities", "temperatures"]
+        );
+        assert_eq!(row_count(&ledger), row_count(&shared));
+        assert_eq!(
+            ledger.current_state(None, None, None).unwrap(),
+            shared.current_state(None, None, None).unwrap()
+        );
+        assert_eq!(
+            ledger.names().name_of(&demo("thermo")),
+            Some(("demo", "thermo"))
+        );
+    }
+
+    /// Merging a ledger again stores its rows again, but names and the latest state stay.
+    #[test]
+    fn test_merging_twice_appends_rows_but_keeps_state_and_names() {
+        let mut shared = make_two_table_ledger();
+        shared
+            .register_name(demo("thermo"), "demo", "thermo")
+            .unwrap();
+        let mut ledger = Ledger::new();
+        ledger.merge(&shared).unwrap();
+        let state = ledger.current_state(None, None, None).unwrap();
+
+        ledger.merge(&shared).unwrap();
+        assert_eq!(row_count(&ledger), 2 * row_count(&shared));
+        assert_eq!(ledger.current_state(None, None, None).unwrap(), state);
+        assert_eq!(ledger.names().len(), 1);
+    }
+
+    /// A merge that would put an entity in a second table, or clash with a table, changes
+    /// nothing.
+    #[test]
+    fn test_merge_checks_owners_and_tables_before_changing_anything() {
+        let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+        let mut ledger = make_two_table_ledger();
+        let (batches, rows) = (ledger.len(), row_count(&ledger));
+
+        let mut other = make_entity_ledger();
+        other
+            .append(entity_rows(&[(demo("thermo"), earth, 1.0)], 200))
+            .unwrap();
+        let err = ledger.merge(&other).unwrap_err();
+        assert!(
+            err.contains(&demo("thermo").to_hyphenated()) && err.contains("'temperatures'"),
+            "{err}"
+        );
+
+        let mut other = Ledger::new();
+        other.add_table("temperatures", &pose_schema()).unwrap();
+        let err = ledger.merge(&other).unwrap_err();
+        assert!(err.contains("another schema"), "{err}");
+
+        assert_eq!((ledger.len(), row_count(&ledger)), (batches, rows));
+        assert_eq!(ledger.table_names().count(), 2);
+    }
+
+    /// Rows per table, in table order.
+    fn table_rows(ledger: &Ledger) -> Vec<usize> {
+        (ledger.tables.iter())
+            .map(|t| t.all_batches().map(|b| b.num_rows()).sum())
+            .collect()
+    }
+
+    /// Time and spatial filters apply in every table; a table with no match is left out.
+    #[test]
+    fn test_filtered_queries_across_tables() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        for t in 0..10u64 {
+            ledger
+                .append(entity_rows(&[(demo("bot"), earth, t as f64)], t))
+                .unwrap();
+            ledger
+                .append(temperature_rows(
+                    demo("thermo"),
+                    earth,
+                    100.0 + t as f64,
+                    &[(t, 290.0)],
+                ))
+                .unwrap();
+        }
+
+        let window = SpatiotemporalFilter::new().with_time_range(at_ns(3), at_ns(5));
+        let found = ledger.query(&window, None).unwrap();
+        assert_eq!(row_counts(&found), [("entities", 3), ("temperatures", 3)]);
+
+        let near = SpatiotemporalFilter::new().with_spatial([0.0, 0.0, 0.0], 4.5);
+        let found = ledger.query(&near, None).unwrap();
+        assert_eq!(
+            row_counts(&found),
+            [("entities", 5)],
+            "no reading is that close"
+        );
+    }
+
+    /// Under a memory limit, appends to two tables evict from both, oldest first, and each
+    /// table keeps its entities' latest rows.
+    #[test]
+    fn test_memory_limit_evicts_across_tables_through_appends() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let entity = |t: u64| entity_rows(&[(demo("bot"), earth, t as f64)], t);
+        // Room for both unsealed tails, which are never evicted.
+        let limit = 8 * full_tail_bytes(entity);
+
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        ledger.set_memory_limit(Some(limit)).unwrap();
+        let steps = 20 * (SEGMENT_THRESHOLD as u64 + 1);
+        for t in 0..steps {
+            ledger.append(entity(t)).unwrap();
+            ledger
+                .append(temperature_rows(
+                    demo("thermo"),
+                    earth,
+                    0.0,
+                    &[(t, t as f64)],
+                ))
+                .unwrap();
+            assert!(ledger.resident_bytes() <= limit, "step {t}");
+        }
+
+        let rows = table_rows(&ledger);
+        assert!(
+            rows.iter().all(|&r| r < steps as usize),
+            "both evicted: {rows:?}"
+        );
+        let state = ledger.current_state(None, Some(j2000()), None).unwrap();
+        assert_eq!(row_counts(&state), [("entities", 1), ("temperatures", 1)]);
+        let latest = (state[1].1.column_by_name("temperature_k").unwrap().as_any())
+            .downcast_ref::<arrow::array::Float64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(latest, (steps - 1) as f64);
+        assert_eq!(x_at(&ledger, demo("bot"), steps), Some((steps - 1) as f64));
+    }
+
+    /// The default `current_state` cutoff is ledger-wide: an hour before the newest row in
+    /// any table, so a table that stopped reporting drops out until `not_before` reaches back.
+    #[test]
+    fn test_the_default_cutoff_is_ledger_wide() {
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        let two_hours = 2 * CURRENT_STATE_WINDOW_NS;
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        ledger
+            .append(temperature_rows(demo("thermo"), earth, 0.0, &[(0, 290.0)]))
+            .unwrap();
+        ledger
+            .append(entity_rows(&[(demo("bot"), earth, 1.0)], two_hours))
+            .unwrap();
+
+        let state = ledger.current_state(None, None, None).unwrap();
+        assert_eq!(row_counts(&state), [("entities", 1)]);
+        let state = ledger.current_state(None, Some(j2000()), None).unwrap();
+        assert_eq!(row_counts(&state), [("entities", 1), ("temperatures", 1)]);
     }
 
     /// Nested field names count, which `DataType::equals_datatype` alone would ignore.
