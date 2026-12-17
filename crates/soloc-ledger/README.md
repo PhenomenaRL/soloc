@@ -30,10 +30,11 @@ answers about *where everything is*.
   topology history is trimmed to the window. Segments are kept to about an eighth of the limit
   (splitting larger ones), so eviction is gradual. The limit bounds the ledger's bytes, not the
   process.
-- **Persistence.** `save_ipc` / `load_ipc` round-trip the ledger through Arrow IPC (local paths or,
-  from the server, object-store URLs), one IPC batch per segment, rebuilding all derived state on
-  load. A schema-only IPC form lets you bake an empty schema into an image so a fresh server starts
-  with the right shape. For now a saved file holds exactly one table, loaded back as `entities`.
+- **Persistence.** `save_ipc(dir)` / `load_ipc(dir)` round-trip the ledger through Arrow IPC:
+  `manifest.arrow` (the tables, in creation order), `names.arrow`, and `tables/<name>.arrow`
+  with one IPC batch per segment. Load reads only what the manifest names and rebuilds all derived
+  state. `to_ipc_files` / `from_ipc_files` carry the same files as bytes (the server uses them for
+  object-store URLs). An empty ledger saves too, so a saved directory also distributes schemas.
 
 Querying/Reading (each takes `tables`, `None` for all, and answers per table):
 - `query` / `stream_query` for spatiotemporal filters

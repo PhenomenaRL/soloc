@@ -9,12 +9,13 @@
 //! ([`Ledger::set_memory_limit`]) the oldest segments are evicted, keeping each entity's
 //! latest row, so the ledger holds a rolling window of recent history.
 
-use arrow::array::Array;
-use arrow::datatypes::{Field, SchemaRef};
+use arrow::array::{Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use hifitime::{Duration, Epoch};
 use nalgebra::Isometry3;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use anise::prelude::Almanac;
 use spacetimestamp::ephemeris::j2000_tai;
@@ -50,8 +51,14 @@ const CURRENT_STATE_WINDOW_NS: u64 = 3_600 * 1_000_000_000; // 1 hour
 /// How many conflicting entities an ownership error names before summarising the rest.
 const CLASHES_SHOWN: usize = 5;
 
-/// The table [`Ledger::load_ipc`] and the other single-file loaders put rows in.
-const LOADED_TABLE: &str = "entities";
+/// The file of a saved ledger that lists its tables, in creation order.
+pub const MANIFEST_FILE: &str = "manifest.arrow";
+
+/// The file of a saved ledger that holds its name registry.
+pub const NAMES_FILE: &str = "names.arrow";
+
+/// The folder of a saved ledger that holds one file per table.
+const TABLES_DIR: &str = "tables";
 
 /// An append-only store of [`RecordBatch`]es forming the soloc Universal Ledger.
 ///
@@ -707,89 +714,55 @@ impl Ledger {
         self.names.merge_batches(&batches)
     }
 
-    /// The ledger's one table: single-file persistence holds exactly one.
-    fn only_table(&self) -> Result<&Table, String> {
-        match self.tables.as_slice() {
-            [table] => Ok(table),
-            tables => Err(format!(
-                "single-file persistence needs exactly one table, found {}",
-                tables.len()
-            )),
+    /// What a saved ledger holds, file by file, in write order: each table (one IPC batch per
+    /// segment, nothing concatenated), the name registry, then the manifest.
+    fn ipc_plan(&self) -> Result<Vec<(String, SchemaRef, Vec<RecordBatch>)>, String> {
+        let mut files: Vec<(String, SchemaRef, Vec<RecordBatch>)> = (self.tables.iter())
+            .map(|t| {
+                let batches = t.all_batches().cloned().collect();
+                (table_file(&t.name), t.schema.clone(), batches)
+            })
+            .collect();
+        files.push((
+            NAMES_FILE.to_string(),
+            registry_schema(),
+            vec![self.export_names()?],
+        ));
+        let names = StringArray::from_iter_values(self.table_names());
+        let manifest = RecordBatch::try_new(manifest_schema(), vec![Arc::new(names)])
+            .map_err(|e| format!("failed to build the manifest: {e}"))?;
+        files.push((MANIFEST_FILE.to_string(), manifest_schema(), vec![manifest]));
+        Ok(files)
+    }
+
+    /// Saves the ledger in directory `dir`, creating it if needed: [`MANIFEST_FILE`] (the
+    /// table names, in creation order, written last), [`NAMES_FILE`], and one
+    /// `tables/<name>.arrow` per table. An empty ledger saves too.
+    pub fn save_ipc(&self, dir: &Path) -> Result<(), String> {
+        let tables = dir.join(TABLES_DIR);
+        std::fs::create_dir_all(&tables)
+            .map_err(|e| format!("failed to create '{}': {e}", tables.display()))?;
+        for (file, schema, batches) in self.ipc_plan()? {
+            ipc::write_file(&dir.join(file), &batches, &schema)?;
         }
-    }
-
-    /// An empty ledger with one table, [`LOADED_TABLE`], for `schema`.
-    fn with_loaded_table(schema: &SchemaRef) -> Result<Self, String> {
-        let mut ledger = Self::new();
-        ledger.add_table(LOADED_TABLE, schema)?;
-        Ok(ledger)
-    }
-
-    /// Every stored batch as its own IPC batch, in insertion order. Nothing is concatenated,
-    /// so saving costs no second copy of the ledger.
-    fn batches_for_ipc(&self) -> Vec<RecordBatch> {
-        self.all_batches().cloned().collect()
-    }
-
-    /// Serializes all batches to an Arrow IPC file at `path`, and the name registry to a
-    /// sibling file beside it (see [`names_sibling_path`]). Needs exactly one table.
-    pub fn save_ipc(&self, path: &Path) -> Result<(), String> {
-        if self.is_empty() {
-            return Err(
-                "Cannot save an empty ledger — use save_schema_ipc to persist just the schema"
-                    .to_string(),
-            );
-        }
-
-        ipc::write_file(path, &self.batches_for_ipc(), &self.only_table()?.schema)?;
-
-        let names_path = names_sibling_path(path);
-        std::fs::write(&names_path, self.names_to_ipc_bytes()?).map_err(|e| {
-            format!(
-                "Failed to write name registry '{}': {e}",
-                names_path.display()
-            )
-        })?;
-
         Ok(())
     }
 
-    /// Writes the ledger's schema to an Arrow IPC file with zero data batches. Needs exactly
-    /// one table.
-    ///
-    /// The file can be read back by [`Ledger::load_schema_ipc`] or by any language that
-    /// speaks Arrow IPC (Python `pyarrow`, Java, Go, …).
-    ///
-    /// Intended use: bake the output file into a Docker image so a freshly started
-    /// `soloc-server` can call [`Ledger::load_schema_ipc`] at startup and be ready to
-    /// accept data without any prior knowledge of the schema at the call-site.
-    pub fn save_schema_ipc(&self, path: &Path) -> Result<(), String> {
-        ipc::write_file(path, &[], &self.only_table()?.schema)
+    /// The files [`Ledger::save_ipc`] writes, as `(relative path, bytes)` in write order:
+    /// one consistent cut, for an object store or another process.
+    pub fn to_ipc_files(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        (self.ipc_plan()?.into_iter())
+            .map(|(file, schema, batches)| Ok((file, ipc::write_bytes(&batches, &schema)?)))
+            .collect()
     }
 
-    /// Reads the Arrow schema from an IPC file and returns an empty [`Ledger`] with one table,
-    /// `entities`, for that schema.
-    ///
-    /// Pair with [`Ledger::save_schema_ipc`] for schema distribution (e.g. baking a
-    /// schema file into a Docker image).
-    pub fn load_schema_ipc(path: &Path) -> Result<Self, String> {
-        Self::with_loaded_table(&ipc::read_file_schema(path)?)
-    }
-
-    /// Serializes the ledger's schema to an in-memory Arrow IPC buffer with zero data batches.
-    /// Needs exactly one table.
-    ///
-    /// The bytes are in exactly the same format as [`Ledger::save_schema_ipc`] produces.
-    /// Useful for transmitting a schema over the network or embedding it in another format
-    /// without writing a temporary file.
-    pub fn schema_to_ipc_bytes(&self) -> Result<Vec<u8>, String> {
-        ipc::write_bytes(&[], &self.only_table()?.schema)
-    }
-
-    /// Deserializes a schema from an in-memory Arrow IPC buffer and returns an empty
-    /// [`Ledger`] with one table, `entities`, for that schema.
-    pub fn from_schema_ipc_bytes(bytes: &[u8]) -> Result<Self, String> {
-        Self::with_loaded_table(&ipc::read_bytes_schema(bytes)?)
+    /// The table files `manifest` names, in order: what a loader fetches besides
+    /// [`NAMES_FILE`].
+    pub fn manifest_files(manifest: &[u8]) -> Result<Vec<String>, String> {
+        Ok(read_manifest(manifest)?
+            .iter()
+            .map(|name| table_file(name))
+            .collect())
     }
 
     /// Returns the maximum stored timestamp in any table as a J2000-relative [`Duration`],
@@ -850,79 +823,116 @@ impl Ledger {
         Ok(found)
     }
 
-    /// Loads a ledger from an Arrow IPC file previously saved with [`Ledger::save_ipc`].
-    ///
-    /// Reads the schema from the IPC file and validates it (see [`Ledger::new`]).
-    pub fn load_ipc(path: &Path) -> Result<Self, String> {
-        let (schema, batches) = ipc::read_file(path)?;
-        let mut ledger = Self::from_loaded(schema, batches, "IPC file")?;
-
-        let names_path = names_sibling_path(path);
-        if names_path.exists() {
-            let bytes = std::fs::read(&names_path).map_err(|e| {
-                format!(
-                    "Failed to read name registry '{}': {e}",
-                    names_path.display()
-                )
-            })?;
-            ledger.merge_names_from_ipc_bytes(&bytes)?;
-        }
-
-        Ok(ledger)
+    /// Loads a ledger saved by [`Ledger::save_ipc`] in directory `dir`. Only the tables the
+    /// manifest names are read; a missing [`NAMES_FILE`] loads with no names.
+    pub fn load_ipc(dir: &Path) -> Result<Self, String> {
+        let manifest = dir.join(MANIFEST_FILE);
+        let manifest = std::fs::read(&manifest)
+            .map_err(|e| format!("failed to read '{}': {e}", manifest.display()))?;
+        let tables = (read_manifest(&manifest)?.into_iter())
+            .map(|name| {
+                let (schema, batches) = ipc::read_file(&dir.join(table_file(&name)))?;
+                Ok((name, schema, batches))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let names = dir.join(NAMES_FILE);
+        let names = match names.exists() {
+            true => Some(
+                std::fs::read(&names)
+                    .map_err(|e| format!("failed to read '{}': {e}", names.display()))?,
+            ),
+            false => None,
+        };
+        Self::from_saved(tables, names.as_deref())
     }
 
-    /// Serializes all batches to an in-memory Arrow IPC buffer. Needs exactly one table.
-    pub fn save_ipc_to_bytes(&self) -> Result<Vec<u8>, String> {
-        if self.is_empty() {
-            return Err(
-                "Cannot save an empty ledger — use schema_to_ipc_bytes to persist just the schema"
-                    .to_string(),
-            );
-        }
-        ipc::write_bytes(&self.batches_for_ipc(), &self.only_table()?.schema)
+    /// Loads a ledger from files as [`Ledger::to_ipc_files`] returns them. Files the manifest
+    /// does not name are ignored; a missing [`NAMES_FILE`] loads with no names.
+    pub fn from_ipc_files(files: &[(String, Vec<u8>)]) -> Result<Self, String> {
+        let get = |file: &str| {
+            (files.iter())
+                .find(|(f, _)| f == file)
+                .map(|(_, bytes)| bytes.as_slice())
+        };
+        let manifest = get(MANIFEST_FILE).ok_or_else(|| format!("no '{MANIFEST_FILE}'"))?;
+        let tables = (read_manifest(manifest)?.into_iter())
+            .map(|name| {
+                let file = table_file(&name);
+                let bytes =
+                    get(&file).ok_or_else(|| format!("no '{file}', which the manifest names"))?;
+                let (schema, batches) = ipc::read_bytes(bytes)?;
+                Ok((name, schema, batches))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Self::from_saved(tables, get(NAMES_FILE))
     }
 
-    /// Deserializes a ledger from an in-memory Arrow IPC buffer.
-    ///
-    /// Reads the schema from the IPC bytes and validates it (see [`Ledger::new`]).
-    pub fn load_ipc_from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let (schema, batches) = ipc::read_bytes(bytes)?;
-        Self::from_loaded(schema, batches, "IPC bytes")
-    }
-
-    /// Validates a loaded schema, rejects an empty payload, and rebuilds the derived state.
-    /// The rows go in one table, `entities`.
+    /// Rebuilds a saved ledger from its tables, in manifest order, and its registry bytes.
     ///
     /// Each batch becomes a sealed segment as it stands, in saved order: nothing is copied,
     /// and all of it can be evicted. A loaded ledger has no memory limit yet; setting one
-    /// splits any oversized segment (see [`Ledger::set_memory_limit`]). A file this ledger
-    /// wrote holds at most [`SEGMENT_THRESHOLD`](crate::table::SEGMENT_THRESHOLD) small batches (its old tail), so the segment
-    /// count stays bounded.
-    fn from_loaded(
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-        source: &str,
+    /// splits any oversized segment (see [`Ledger::set_memory_limit`]). A table this ledger
+    /// wrote holds at most [`SEGMENT_THRESHOLD`](crate::table::SEGMENT_THRESHOLD) small
+    /// batches (its old tail), so the segment count stays bounded.
+    fn from_saved(
+        tables: Vec<(String, SchemaRef, Vec<RecordBatch>)>,
+        names: Option<&[u8]>,
     ) -> Result<Self, String> {
-        if batches.is_empty() {
-            return Err(format!("{source} contained no record batches"));
+        let mut ledger = Self::new();
+        for (name, schema, batches) in tables {
+            let idx = ledger.tables.len();
+            ledger.add_table(&name, &schema)?;
+            if ledger.tables.len() == idx {
+                return Err(format!("the manifest names table '{name}' twice"));
+            }
+            let table = &mut ledger.tables[idx];
+            for batch in batches {
+                let segment = Segment::new(batch)?;
+                table.resident_bytes += segment.bytes;
+                table.segments.push(segment);
+            }
         }
-        let mut ledger = Self::with_loaded_table(&schema)?;
-        let table = &mut ledger.tables[0];
-        for batch in batches {
-            let segment = Segment::new(batch)?;
-            table.resident_bytes += segment.bytes;
-            table.segments.push(segment);
+        if let Some(bytes) = names {
+            ledger.merge_names_from_ipc_bytes(bytes)?;
         }
         ledger.rebuild_derived_state()?;
         Ok(ledger)
     }
 }
 
-/// Where [`Ledger::save_ipc`] writes the name registry for a ledger saved at `path`.
-pub fn names_sibling_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".names.arrow");
-    PathBuf::from(name)
+/// A saved ledger's file for table `name`.
+fn table_file(name: &str) -> String {
+    format!("{TABLES_DIR}/{name}.arrow")
+}
+
+/// The schema of [`MANIFEST_FILE`]: the table names, one per row, in creation order.
+fn manifest_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "table",
+        DataType::Utf8,
+        false,
+    )]))
+}
+
+/// The table names a manifest lists, in order.
+fn read_manifest(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let (schema, batches) = ipc::read_bytes(bytes)?;
+    if !same_shape(&schema, &manifest_schema()) {
+        return Err(format!(
+            "'{MANIFEST_FILE}' has an unexpected schema: {schema:?}"
+        ));
+    }
+    let mut names = Vec::new();
+    for batch in &batches {
+        let column = (batch.column(0).as_any())
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| format!("'{MANIFEST_FILE}' column is not Utf8"))?;
+        if column.null_count() > 0 {
+            return Err(format!("'{MANIFEST_FILE}' lists a null table name"));
+        }
+        names.extend(column.iter().flatten().map(str::to_string));
+    }
+    Ok(names)
 }
 
 /// Whether `a` and `b` have the same shape: the same fields in the same order, differing at
@@ -1028,10 +1038,14 @@ mod tests {
         PrescribedId::abstract_source("test", "src").expect("test source id is valid")
     }
 
-    /// Removes both files a `save_ipc` produces including the rows and the name registry beside them.
-    fn remove_saved_ledger(path: &Path) {
-        std::fs::remove_file(path).ok();
-        std::fs::remove_file(names_sibling_path(path)).ok();
+    /// Removes a directory `save_ipc` wrote.
+    fn remove_saved_ledger(dir: &Path) {
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `ledger` saved with `to_ipc_files` and loaded back with `from_ipc_files`.
+    fn round_trip(ledger: &Ledger) -> Ledger {
+        Ledger::from_ipc_files(&ledger.to_ipc_files().unwrap()).unwrap()
     }
 
     /// Build a single-row pose batch for `demo("probe")`.
@@ -1295,28 +1309,24 @@ mod tests {
     }
 
     /// Both transports, because they are separate entry points: the byte form is what the
-    /// server hands over Flight, and the path form additionally writes the sibling names file.
+    /// server hands to an object store, and the directory form streams each file to disk.
     #[test]
     fn test_save_and_load_ipc_round_trips_through_both_transports() {
         let mut ledger = make_pose_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
         ledger.append(make_batch([4.0, 5.0, 6.0], 1000)).unwrap();
 
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let path = std::env::temp_dir().join("soloc_ledger_test.arrows");
-        ledger.save_ipc(&path).unwrap();
+        let dir = std::env::temp_dir().join("soloc_ledger_test");
+        ledger.save_ipc(&dir).unwrap();
 
-        for loaded in [
-            Ledger::load_ipc_from_bytes(&bytes).unwrap(),
-            Ledger::load_ipc(&path).unwrap(),
-        ] {
+        for loaded in [round_trip(&ledger), Ledger::load_ipc(&dir).unwrap()] {
             // Each stored batch is saved as its own IPC batch, so both come back.
             assert_eq!(loaded.len(), 2);
             let total_rows: usize = loaded.all_batches().map(|b| b.num_rows()).sum();
             assert_eq!(total_rows, 2);
         }
 
-        remove_saved_ledger(&path);
+        remove_saved_ledger(&dir);
     }
 
     /// A ledger of sealed segments plus a tail saves as many IPC batches and reloads to the
@@ -1329,7 +1339,7 @@ mod tests {
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
                 .unwrap();
         }
-        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
+        let loaded = round_trip(&ledger);
 
         assert_eq!(loaded.len(), ledger.len());
         let before: Vec<&RecordBatch> = ledger.all_batches().collect();
@@ -1363,7 +1373,7 @@ mod tests {
         }
         assert_eq!(ledger.tables[0].segments.len(), 1, "a seal has happened");
 
-        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
+        let loaded = round_trip(&ledger);
 
         let sorted = |l: &Ledger| {
             let state = only(l.current_state(None, Some(j2000()), None).unwrap());
@@ -1447,13 +1457,13 @@ mod tests {
                 .append(entity_rows(&[(demo("bot"), earth, 1.0)], t))
                 .unwrap();
         }
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let loaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
+        let files = ledger.to_ipc_files().unwrap();
+        let bytes: usize = files.iter().map(|(_, file)| file.len()).sum();
+        let loaded = Ledger::from_ipc_files(&files).unwrap();
         assert!(
-            loaded.resident_bytes() <= 2 * bytes.len(),
-            "{} resident for a {}-byte file",
-            loaded.resident_bytes(),
-            bytes.len()
+            loaded.resident_bytes() <= 2 * bytes,
+            "{} resident for {bytes} bytes of files",
+            loaded.resident_bytes()
         );
     }
 
@@ -1510,7 +1520,7 @@ mod tests {
     fn test_memory_limit_splits_a_loaded_single_batch_segment() {
         let mut source = make_entity_ledger();
         source.append(timeline(1000)).unwrap();
-        let mut ledger = Ledger::load_ipc_from_bytes(&source.save_ipc_to_bytes().unwrap()).unwrap();
+        let mut ledger = round_trip(&source);
         assert_eq!(ledger.tables[0].segments.len(), 1);
 
         let limit = ledger.resident_bytes() / 2;
@@ -1539,7 +1549,7 @@ mod tests {
         ledger.set_memory_limit(Some(limit)).unwrap();
         ledger.append(batch).unwrap();
 
-        let mut loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
+        let mut loaded = round_trip(&ledger);
         loaded.set_memory_limit(Some(limit)).unwrap();
         assert_eq!(loaded.len(), ledger.len());
         assert_eq!(row_count(&loaded), row_count(&ledger));
@@ -1673,7 +1683,7 @@ mod tests {
         // beacon@0, truck@1, rover@1 (Earth) trimmed, rover@early (beacon) in force, rover@late.
         assert_eq!(ledger.export_topology().unwrap().num_rows(), 4);
 
-        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
+        let loaded = round_trip(&ledger);
         let future = at_ns(steps + 1000);
         for id in [beacon, rover, truck] {
             assert_eq!(
@@ -1728,68 +1738,51 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // schema IPC round-trip tests
+    // saved ledger layout
     // -----------------------------------------------------------------------
 
+    /// A ledger with no tables, and a table with no rows, both save and load back: a saved
+    /// ledger is also how a schema is distributed.
     #[test]
-    fn test_save_and_load_schema_ipc_round_trip() {
-        let ledger = make_pose_ledger();
-        let path = std::env::temp_dir().join("soloc_schema_test.arrows");
-        ledger.save_schema_ipc(&path).unwrap();
-        let loaded = Ledger::load_schema_ipc(&path).unwrap();
-        assert!(loaded.is_empty(), "schema-loaded ledger must be empty");
-        assert_eq!(loaded.schema("entities"), ledger.schema("poses"));
-        std::fs::remove_file(path).ok();
-    }
+    fn test_empty_ledgers_and_empty_tables_round_trip() {
+        assert_eq!(round_trip(&Ledger::new()).table_names().count(), 0);
 
-    #[test]
-    fn test_schema_to_and_from_ipc_bytes_round_trip() {
-        let ledger = make_pose_ledger();
-        let bytes = ledger.schema_to_ipc_bytes().unwrap();
-        let loaded = Ledger::from_schema_ipc_bytes(&bytes).unwrap();
+        let loaded = round_trip(&make_pose_ledger());
         assert!(loaded.is_empty());
-        assert_eq!(loaded.schema("entities"), ledger.schema("poses"));
+        assert_eq!(loaded.schema("poses"), Some(&pose_schema()));
     }
 
+    /// Load reads only the tables the manifest names, and a named file that is missing fails
+    /// naming it.
     #[test]
-    fn test_load_schema_ipc_ignores_data_batches() {
-        // Save a ledger that has data, then reload it as schema-only.
-        // The resulting ledger should be empty regardless of what was in the file.
+    fn test_load_reads_only_what_the_manifest_names() {
         let mut ledger = make_pose_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
-        let path = std::env::temp_dir().join("soloc_schema_data_test.arrows");
-        ledger.save_ipc(&path).unwrap();
-        let schema_only = Ledger::load_schema_ipc(&path).unwrap();
-        assert!(
-            schema_only.is_empty(),
-            "load_schema_ipc must ignore data batches"
-        );
-        assert_eq!(schema_only.schema("entities"), ledger.schema("poses"));
-        remove_saved_ledger(&path);
+        let dir = std::env::temp_dir().join("soloc_manifest_test");
+        ledger.save_ipc(&dir).unwrap();
+
+        let (manifest, poses) = (dir.join(MANIFEST_FILE), dir.join("tables/poses.arrow"));
+        let files = Ledger::manifest_files(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(files, ["tables/poses.arrow"]);
+
+        std::fs::copy(&poses, dir.join("tables/stray.arrow")).unwrap();
+        let loaded = Ledger::load_ipc(&dir).unwrap();
+        assert_eq!(loaded.table_names().collect::<Vec<_>>(), ["poses"]);
+
+        std::fs::remove_file(&poses).unwrap();
+        let err = Ledger::load_ipc(&dir).unwrap_err();
+        assert!(err.contains("poses.arrow"), "{err}");
+        remove_saved_ledger(&dir);
     }
 
     #[test]
-    fn test_save_schema_ipc_accepts_empty_ledger() {
-        // Unlike save_ipc, save_schema_ipc must not error on an empty ledger.
-        let ledger = make_pose_ledger();
-        assert!(ledger.is_empty());
-        let path = std::env::temp_dir().join("soloc_schema_empty_test.arrows");
-        ledger.save_schema_ipc(&path).unwrap();
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn test_save_ipc_still_rejects_empty_ledger() {
-        let ledger = make_pose_ledger();
-        assert!(
-            ledger.save_ipc_to_bytes().is_err(),
-            "save_ipc_to_bytes must error on empty ledger"
-        );
-        let path = std::env::temp_dir().join("soloc_save_empty_reject.arrows");
-        assert!(
-            ledger.save_ipc(&path).is_err(),
-            "save_ipc must error on empty ledger"
-        );
+    fn test_from_ipc_files_names_a_missing_table_file() {
+        let files = make_two_table_ledger().to_ipc_files().unwrap();
+        let without: Vec<_> = (files.into_iter())
+            .filter(|(f, _)| f != "tables/temperatures.arrow")
+            .collect();
+        let err = Ledger::from_ipc_files(&without).unwrap_err();
+        assert!(err.contains("tables/temperatures.arrow"), "{err}");
     }
 
     #[test]
@@ -1975,7 +1968,7 @@ mod tests {
             only(ledger.current_state(None, None, None).unwrap()).num_rows(),
             2
         );
-        ledger.save_ipc_to_bytes().unwrap();
+        ledger.to_ipc_files().unwrap();
     }
 
     /// Any difference beyond metadata is rejected at append, not left to fail a later concat.
@@ -2234,16 +2227,28 @@ mod tests {
         assert!(!ledger.evict_oldest_segment().unwrap());
     }
 
-    /// Single-file persistence holds one table, loaded back as `entities`.
+    /// Every table saves and loads back, in creation order, with the same rows and owners.
     #[test]
-    fn test_single_file_persistence_holds_one_table() {
-        let err = make_two_table_ledger().save_ipc_to_bytes().unwrap_err();
-        assert!(err.contains("exactly one table"), "{err}");
+    fn test_tables_round_trip_in_creation_order() {
+        let ledger = make_two_table_ledger();
+        let dir = std::env::temp_dir().join("soloc_two_tables");
+        ledger.save_ipc(&dir).unwrap();
 
-        let mut ledger = make_pose_ledger();
-        ledger.append(make_batch([0.0; 3], 0)).unwrap();
-        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
-        assert_eq!(loaded.table_names().collect::<Vec<_>>(), ["entities"]);
+        for mut loaded in [round_trip(&ledger), Ledger::load_ipc(&dir).unwrap()] {
+            assert_eq!(
+                loaded.table_names().collect::<Vec<_>>(),
+                ["entities", "temperatures"]
+            );
+            assert_eq!(loaded.schema("temperatures"), Some(&temperature_schema()));
+            assert_eq!(
+                loaded.current_state(None, None, None).unwrap(),
+                ledger.current_state(None, None, None).unwrap()
+            );
+            let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+            let clash = loaded.append(entity_rows(&[(demo("thermo"), earth, 1.0)], 200));
+            assert!(clash.is_err(), "ownership survives the reload");
+        }
+        remove_saved_ledger(&dir);
     }
 
     /// Nested field names count, which `DataType::equals_datatype` alone would ignore.
@@ -2504,8 +2509,7 @@ mod tests {
     #[test]
     fn test_ipc_round_trip_rebuilds_topology() {
         let ledger = make_two_hop_ledger();
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
+        let reloaded = round_trip(&ledger);
 
         let ResolvedFrame {
             root, iso_km: iso, ..
@@ -2593,8 +2597,7 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.export_topology().unwrap().num_rows(), 2);
 
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
+        let reloaded = round_trip(&ledger);
 
         assert_eq!(
             reloaded.export_topology().unwrap().num_rows(),
@@ -2612,8 +2615,7 @@ mod tests {
         let ledger = make_two_hop_ledger();
         let before = ledger.resolve_frame_at(demo("robot"), j2000()).unwrap();
 
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let mut reloaded = Ledger::load_ipc_from_bytes(&bytes).unwrap();
+        let mut reloaded = round_trip(&ledger);
 
         let cached = reloaded
             .resolve_frame_at(demo("robot"), j2000())
@@ -2671,20 +2673,20 @@ mod tests {
             .register_name(demo("robot"), "demo", "robot")
             .unwrap();
 
-        let path = std::env::temp_dir().join("soloc_names_round_trip.arrows");
-        ledger.save_ipc(&path).unwrap();
+        let dir = std::env::temp_dir().join("soloc_names_round_trip");
+        ledger.save_ipc(&dir).unwrap();
         assert!(
-            names_sibling_path(&path).exists(),
+            dir.join(NAMES_FILE).exists(),
             "save_ipc must write the registry beside the rows"
         );
 
-        let loaded = Ledger::load_ipc(&path).unwrap();
+        let loaded = Ledger::load_ipc(&dir).unwrap();
         assert_eq!(
             loaded.names().name_of(&demo("robot")),
             Some(("demo", "robot"))
         );
 
-        remove_saved_ledger(&path);
+        remove_saved_ledger(&dir);
     }
 
     /// Losing the registry degrades display and nothing else.
@@ -2695,11 +2697,11 @@ mod tests {
             .register_name(demo("robot"), "demo", "robot")
             .unwrap();
 
-        let path = std::env::temp_dir().join("soloc_names_absent.arrows");
-        ledger.save_ipc(&path).unwrap();
-        std::fs::remove_file(names_sibling_path(&path)).unwrap();
+        let dir = std::env::temp_dir().join("soloc_names_absent");
+        ledger.save_ipc(&dir).unwrap();
+        std::fs::remove_file(dir.join(NAMES_FILE)).unwrap();
 
-        let loaded = Ledger::load_ipc(&path).expect("an absent registry is not an error");
+        let loaded = Ledger::load_ipc(&dir).expect("an absent registry is not an error");
         assert!(loaded.names().is_empty());
 
         // The chain still resolves to the same root and the same offset.
@@ -2712,7 +2714,7 @@ mod tests {
         );
         assert!((iso.translation.vector.x - 55.0).abs() < 1e-9);
 
-        remove_saved_ledger(&path);
+        remove_saved_ledger(&dir);
     }
 
     /// A peer's claimed binding is re-derived from the id, never trusted.
@@ -3290,8 +3292,7 @@ mod tests {
     /// Checks that `resolve_frame_at`'s cache fast path and its indexed fallback give the same
     /// answer, including on the epoch-tie rule, where both must keep the *first* row seen.
     fn assert_cache_agrees_with_index(ledger: &Ledger, entity_id: PrescribedId, queries: &[Epoch]) {
-        let bytes = ledger.save_ipc_to_bytes().unwrap();
-        let mut indexed = Ledger::load_ipc_from_bytes(&bytes).unwrap();
+        let mut indexed = round_trip(ledger);
         indexed.clear_pose_cache();
 
         for &epoch in queries {
@@ -3586,8 +3587,7 @@ mod tests {
         let first = evicted.window_start().unwrap().to_parts().1;
         assert!(first > 0, "nothing was evicted");
 
-        let mut reloaded =
-            Ledger::load_ipc_from_bytes(&evicted.save_ipc_to_bytes().unwrap()).unwrap();
+        let mut reloaded = round_trip(&evicted);
         evicted.clear_pose_cache();
         reloaded.clear_pose_cache();
         for (name, ledger) in [("evicted", &evicted), ("reloaded", &reloaded)] {

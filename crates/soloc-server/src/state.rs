@@ -1,5 +1,7 @@
 use anise::almanac::Almanac;
-use soloc_ledger::ledger::Ledger;
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt};
+use soloc_ledger::ledger::{Ledger, MANIFEST_FILE, NAMES_FILE};
 use soloc_ledger::schemas::entity::entity_schema;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -7,11 +9,11 @@ use std::sync::{Arc, RwLock};
 pub struct ServerState {
     pub ledger: Arc<RwLock<Ledger>>,
     pub almanac: Arc<RwLock<Almanac>>,
+    /// Local directory for the saved ledger.
     pub ledger_path: Option<PathBuf>,
-    /// Object-store URL for the ledger (e.g. `s3://bucket/key`, `gs://bucket/key`,
-    /// `az://container/key`, `file:///abs/path`).  When set, takes priority over
+    /// Object-store location for the saved ledger. When set, takes priority over
     /// `ledger_path` for both load-on-startup and save-on-shutdown.
-    pub ledger_url: Option<String>,
+    pub ledger_store: Option<LedgerStore>,
     /// `storage.memory_limit` in bytes, applied to every ledger the server holds, including
     /// one replaced by the `load_ledger` action.
     pub memory_limit: Option<usize>,
@@ -21,15 +23,26 @@ impl ServerState {
     pub async fn new(
         almanac: Almanac,
         ledger_path: Option<PathBuf>,
-        ledger_url: Option<String>,
+        ledger_store: Option<LedgerStore>,
         schema_path: Option<PathBuf>,
         memory_limit: Option<usize>,
     ) -> Self {
-        let mut ledger = if let Some(ref url) = ledger_url {
-            match object_store_download(url).await {
-                Ok(l) => {
-                    eprintln!("soloc-server: ledger loaded from {url} ({})", describe(&l));
+        let mut ledger = if let Some(ref store) = ledger_store {
+            match store.load().await {
+                Ok(Some(l)) => {
+                    eprintln!(
+                        "soloc-server: ledger loaded from {} ({})",
+                        store.url,
+                        describe(&l)
+                    );
                     l
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "soloc-server: no ledger saved at {} yet; starting empty",
+                        store.url
+                    );
+                    new_empty_ledger(&schema_path)
                 }
                 Err(e) => {
                     eprintln!(
@@ -83,20 +96,20 @@ impl ServerState {
             ledger: Arc::new(RwLock::new(ledger)),
             almanac: Arc::new(RwLock::new(almanac)),
             ledger_path,
-            ledger_url,
+            ledger_store,
             memory_limit,
         }
     }
 
-    /// Persists the ledger to the configured object-store URL (if set) or the local path.
+    /// Persists the ledger to the configured object store (if set) or the local directory.
     pub async fn persist_ledger(&self) {
-        if let Some(ref url) = self.ledger_url {
+        if let Some(ref store) = self.ledger_store {
             // Serialize while holding the lock, then release it BEFORE awaiting the
             // network upload. Holding a std lock across an await blocks executor
             // threads and can deadlock (clippy: await_holding_lock).
             let serialized = match self.ledger.read() {
-                Ok(ledger) => match ledger.save_ipc_to_bytes() {
-                    Ok(bytes) => Some((bytes, describe(&ledger))),
+                Ok(ledger) => match ledger.to_ipc_files() {
+                    Ok(files) => Some((files, describe(&ledger))),
                     Err(e) => {
                         eprintln!("soloc-server: WARNING — ledger serialization failed: {e}");
                         None
@@ -107,9 +120,9 @@ impl ServerState {
                     None
                 }
             };
-            if let Some((bytes, size)) = serialized {
-                match object_store_upload(bytes, url).await {
-                    Ok(()) => eprintln!("soloc-server: ledger saved to {url} ({size})"),
+            if let Some((files, size)) = serialized {
+                match store.save(files).await {
+                    Ok(()) => eprintln!("soloc-server: ledger saved to {} ({size})", store.url),
                     Err(e) => {
                         eprintln!("soloc-server: WARNING — object-store upload failed: {e}")
                     }
@@ -183,37 +196,76 @@ fn new_empty_ledger(schema_path: &Option<PathBuf>) -> Ledger {
     ledger_with_table(&entity_schema()).expect("entity_schema is always a valid ledger schema")
 }
 
-/// Downloads and deserialises a ledger from any object-store URL.
-async fn object_store_download(url_str: &str) -> Result<Ledger, String> {
-    use object_store::ObjectStoreExt;
-
-    let url = url::Url::parse(url_str).map_err(|e| format!("invalid object-store URL: {e}"))?;
-    let (store, path) =
-        object_store::parse_url(&url).map_err(|e| format!("object-store URL parse failed: {e}"))?;
-
-    let bytes = store
-        .get(&path)
-        .await
-        .map_err(|e| format!("object-store get '{url_str}' failed: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("object-store read bytes failed: {e}"))?;
-
-    Ledger::load_ipc_from_bytes(&bytes)
+/// Where a saved ledger lives in an object store: the store, and the prefix its files go
+/// under (the layout of [`Ledger::save_ipc`]).
+pub struct LedgerStore {
+    store: Box<dyn ObjectStore>,
+    prefix: StorePath,
+    /// The URL this was resolved from, for log lines.
+    pub url: String,
 }
 
-/// Uploads pre-serialised ledger bytes to any object-store URL.
-async fn object_store_upload(raw: Vec<u8>, url_str: &str) -> Result<(), String> {
-    use object_store::ObjectStoreExt;
+impl LedgerStore {
+    /// Resolves an object-store URL such as `s3://bucket/soloc/ledger` or
+    /// `file:///var/data/ledger`. Credentials come from the standard environment variables.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let parsed = url::Url::parse(url).map_err(|e| format!("invalid object-store URL: {e}"))?;
+        let (store, prefix) = object_store::parse_url(&parsed)
+            .map_err(|e| format!("object-store URL '{url}' parse failed: {e}"))?;
+        Ok(Self {
+            store,
+            prefix,
+            url: url.to_string(),
+        })
+    }
 
-    let url = url::Url::parse(url_str).map_err(|e| format!("invalid object-store URL: {e}"))?;
-    let (store, path) =
-        object_store::parse_url(&url).map_err(|e| format!("object-store URL parse failed: {e}"))?;
+    /// The store path of `file`, a path relative to the saved ledger (e.g. `tables/x.arrow`).
+    fn path(&self, file: &str) -> StorePath {
+        file.split('/')
+            .fold(self.prefix.clone(), |path, part| path.join(part))
+    }
 
-    store
-        .put(&path, raw.into())
-        .await
-        .map_err(|e| format!("object-store put '{url_str}' failed: {e}"))?;
+    /// The bytes of `file`, or `None` if it does not exist.
+    async fn get(&self, file: &str) -> Result<Option<Vec<u8>>, String> {
+        let read = match self.store.get(&self.path(file)).await {
+            Ok(result) => result.bytes().await,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => Err(e),
+        };
+        read.map(|bytes| Some(bytes.to_vec()))
+            .map_err(|e| format!("object-store get '{}/{file}' failed: {e}", self.url))
+    }
 
-    Ok(())
+    /// The saved ledger, or `None` if nothing has been saved here (no manifest).
+    pub async fn load(&self) -> Result<Option<Ledger>, String> {
+        let Some(manifest) = self.get(MANIFEST_FILE).await? else {
+            return Ok(None);
+        };
+        let table_files = Ledger::manifest_files(&manifest)?;
+        let mut files = vec![(MANIFEST_FILE.to_string(), manifest)];
+        for file in table_files {
+            let bytes = (self.get(&file).await?).ok_or_else(|| {
+                format!(
+                    "'{}/{file}', which the manifest names, is missing",
+                    self.url
+                )
+            })?;
+            files.push((file, bytes));
+        }
+        if let Some(names) = self.get(NAMES_FILE).await? {
+            files.push((NAMES_FILE.to_string(), names));
+        }
+        Ledger::from_ipc_files(&files).map(Some)
+    }
+
+    /// Writes `files` (from [`Ledger::to_ipc_files`]) in order, so the manifest goes last.
+    pub async fn save(&self, files: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+        for (file, bytes) in files {
+            self.store
+                .put(&self.path(&file), bytes.into())
+                .await
+                .map_err(|e| format!("object-store put '{}/{file}' failed: {e}", self.url))?;
+        }
+        Ok(())
+    }
 }

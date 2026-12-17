@@ -49,7 +49,7 @@ max_message_size = 67108864               # bytes per gRPC message, each way; de
 
 [storage]
 # ledger_url (s3:// gs:// az:// file://) takes priority over ledger_path.
-ledger_path = "/var/data/ledger.arrows"
+ledger_path = "/var/data/ledger"           # a directory: manifest.arrow, names.arrow, tables/
 # schema_path = "/var/data/schema.arrow"   # optional zero-row IPC schema for a fresh ledger
 # memory_limit = "5GB"   # optional: evict the oldest rows past this, keeping each entity's latest
 

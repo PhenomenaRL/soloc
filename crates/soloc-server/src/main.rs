@@ -11,7 +11,7 @@ mod service;
 mod state;
 
 use service::SolocFlightService;
-use state::ServerState;
+use state::{LedgerStore, ServerState};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -66,16 +66,15 @@ fn default_bind() -> String {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct StorageConfig {
-    /// Object-store URL for the ledger, e.g.:
-    ///   `s3://my-bucket/soloc/ledger.arrows`
-    ///   `gs://my-bucket/soloc/ledger.arrows`
-    ///   `az://my-container/soloc/ledger.arrows`
-    ///   `file:///var/data/ledger.arrows`
-    /// Loaded on startup; saved on clean shutdown or `save_ledger` action.
+    /// Object-store prefix the ledger's files go under, e.g.:
+    ///   `s3://my-bucket/soloc/ledger`
+    ///   `gs://my-bucket/soloc/ledger`
+    ///   `az://my-container/soloc/ledger`
+    ///   `file:///var/data/ledger`
+    /// Resolved at startup (a bad URL stops it); loaded on startup, saved on clean shutdown.
     /// Credentials are resolved from the standard environment-variable chain.
     ledger_url: Option<String>,
-    /// Local filesystem path for the ledger (`*.arrows`).
-    /// Used when `ledger_url` is not set.
+    /// Local directory for the ledger's files. Used when `ledger_url` is not set.
     ledger_path: Option<String>,
     /// Path to a zero-row Arrow IPC file that defines the schema for a fresh ledger.
     /// Ignored when an existing ledger is loaded (schema comes from the IPC file).
@@ -221,7 +220,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let almanac = load_almanac(&cfg.ephemeris);
 
     let ledger_path = cfg.storage.ledger_path.map(PathBuf::from);
-    let ledger_url = cfg.storage.ledger_url;
+    let ledger_store = (cfg.storage.ledger_url.as_deref())
+        .map(LedgerStore::parse)
+        .transpose()
+        .map_err(|e| format!("storage.ledger_url: {e}"))?;
     let schema_path = cfg.storage.schema_path.map(PathBuf::from);
     let memory_limit = cfg
         .storage
@@ -232,7 +234,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("storage.memory_limit: {e}"))?;
 
     let state = Arc::new(
-        ServerState::new(almanac, ledger_path, ledger_url, schema_path, memory_limit).await,
+        ServerState::new(
+            almanac,
+            ledger_path,
+            ledger_store,
+            schema_path,
+            memory_limit,
+        )
+        .await,
     );
     let service = SolocFlightService::new(state.clone());
 

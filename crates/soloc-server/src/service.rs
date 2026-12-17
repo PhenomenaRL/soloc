@@ -558,12 +558,14 @@ impl FlightService for SolocFlightService {
             }),
             Ok(ActionType {
                 r#type: "save_ledger".to_string(),
-                description: "Persist the ledger to an Arrow IPC file. Body: {path}".to_string(),
+                description: "Persist the ledger to a directory of Arrow IPC files. Body: {path}"
+                    .to_string(),
             }),
             Ok(ActionType {
                 r#type: "load_ledger".to_string(),
-                description: "Replace the in-memory ledger from an Arrow IPC file. Body: {path}"
-                    .to_string(),
+                description:
+                    "Replace the in-memory ledger from a directory of Arrow IPC files. Body: {path}"
+                        .to_string(),
             }),
             Ok(ActionType {
                 r#type: "load_kernel".to_string(),
@@ -785,6 +787,7 @@ impl FlightService for SolocFlightService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::LedgerStore;
     use anise::almanac::Almanac;
     use soloc_ledger::schemas::entity::EntityBuilder;
     use spacetimestamp::schema::StsColumns;
@@ -1032,7 +1035,40 @@ mod tests {
         assert!(replies.iter().all(Result::is_ok), "{replies:?}");
     }
 
-    /// `load_ledger` builds a fresh ledger from the file; it must carry the configured
+    /// A `file://` prefix behaves as any object store: a saved ledger loads back whole, its
+    /// table files land in a `tables/` folder, and an empty prefix holds no ledger.
+    #[tokio::test]
+    async fn test_ledger_store_round_trips_through_an_object_store() {
+        let dir = std::env::temp_dir().join("soloc_server_ledger_store_test");
+        std::fs::remove_dir_all(&dir).ok();
+        let store = LedgerStore::parse(&format!("file://{}", dir.display())).unwrap();
+        assert!(store.load().await.unwrap().is_none(), "nothing saved yet");
+
+        let mut ledger = Ledger::new();
+        ledger
+            .add_table("entities", &soloc_ledger::schemas::entity::entity_schema())
+            .unwrap();
+        let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
+        ledger
+            .append(entity_rows(demo("bot"), earth, 1.0, 0..3))
+            .unwrap();
+        ledger.register_name(demo("bot"), "demo", "bot").unwrap();
+        store.save(ledger.to_ipc_files().unwrap()).await.unwrap();
+        assert!(dir.join("tables/entities.arrow").is_file());
+
+        let loaded = store.load().await.unwrap().expect("a saved ledger");
+        assert_eq!(loaded.table_names().collect::<Vec<_>>(), ["entities"]);
+        assert_eq!(loaded.len(), ledger.len());
+        assert_eq!(loaded.names().name_of(&demo("bot")), Some(("demo", "bot")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_ledger_store_rejects_a_bad_url() {
+        assert!(LedgerStore::parse("not a url").is_err());
+    }
+
+    /// `load_ledger` builds a fresh ledger from the directory; it must carry the configured
     /// memory limit, or a reload would silently lift it.
     #[tokio::test]
     async fn test_load_ledger_keeps_the_memory_limit() {
@@ -1044,7 +1080,7 @@ mod tests {
             full.append(entity_rows(demo("bot"), earth, 1.0, t..t + 1))
                 .unwrap();
         }
-        let path = std::env::temp_dir().join("soloc_server_load_limit_test.arrows");
+        let path = std::env::temp_dir().join("soloc_server_load_limit_test");
         full.save_ipc(&path).unwrap();
         let limit = full.resident_bytes() / 2;
 
@@ -1064,8 +1100,7 @@ mod tests {
             "{} > {limit}",
             ledger.resident_bytes()
         );
-        std::fs::remove_file(&path).ok();
-        std::fs::remove_file(soloc_ledger::ledger::names_sibling_path(&path)).ok();
+        std::fs::remove_dir_all(&path).ok();
     }
 
     /// A malformed body must be rejected as a client error, not surface as an internal panic.

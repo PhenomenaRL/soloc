@@ -631,7 +631,7 @@ fn main() -> Result<(), String> {
     );
     println!(
         "✓ wrote {} ({} names)",
-        soloc_ledger::ledger::names_sibling_path(&out_path).display(),
+        out_path.join(soloc_ledger::ledger::NAMES_FILE).display(),
         ledger.names().len(),
     );
 
