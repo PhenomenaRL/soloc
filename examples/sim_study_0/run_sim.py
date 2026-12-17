@@ -92,7 +92,7 @@ def main():
     p.add_argument("--server", default="grpc://localhost:50051")
     p.add_argument("--scenario", choices=GROUPS,
                    help="run one group alone into out/SCENARIO/ (default: all of them, one ledger)")
-    p.add_argument("--out", help="default out/sim_study_0.arrow, or out/SCENARIO/sim_study_0.arrow")
+    p.add_argument("--out", help="default out/sim_study_0, or out/SCENARIO/sim_study_0")
     p.add_argument("--seed", type=int, default=sc.SEED)
     p.add_argument("--regatta-policy", metavar="MOD:FN",
                    help="strategy for the last regatta boat (see docs/arena.md)")
@@ -118,7 +118,7 @@ def main():
         sys.exit(f"append failed: {e}")
 
     # The server resolves the path from its own working directory, so send it absolute.
-    default = f"out/{args.scenario}/sim_study_0.arrow" if args.scenario else "out/sim_study_0.arrow"
+    default = f"out/{args.scenario}/sim_study_0" if args.scenario else "out/sim_study_0"
     out = Path(args.out or default).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     print(client.action("save_ledger", {"path": str(out)}))

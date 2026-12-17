@@ -1,7 +1,7 @@
 """Checks that two saved ledgers hold the same rows and names, whatever their batch layout:
 e.g. a merge of separate `--scenario` runs against the monolithic run. No server needed.
 
-    python -m tests.compare_ledgers out/sim_study_0.arrow out/mono/sim_study_0.arrow
+    python -m tests.compare_ledgers out/sim_study_0 out/mono/sim_study_0
 """
 
 import argparse

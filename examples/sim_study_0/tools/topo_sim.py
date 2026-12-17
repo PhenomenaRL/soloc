@@ -7,9 +7,9 @@ parent. Astronomical frames are roots; the ledger hands them to anise rather tha
 into their own rows, so the snapshot bodies show up twice: as entities under ICRF, and as
 the IAU_* root that surface sites hang from.
 
-    python -m tools.topo_sim out/sim_study_0.arrow            # tree at the last epoch + events
-    python -m tools.topo_sim out/sim_study_0.arrow --at 2026-09-02T12:00:00
-    python -m tools.topo_sim out/sim_study_0.arrow --server grpc://localhost:50051   # also cross-check export_topology
+    python -m tools.topo_sim out/sim_study_0            # tree at the last epoch + events
+    python -m tools.topo_sim out/sim_study_0 --at 2026-09-02T12:00:00
+    python -m tools.topo_sim out/sim_study_0 --server grpc://localhost:50051   # also cross-check export_topology
 """
 
 import argparse
@@ -28,7 +28,7 @@ from tools.view_sim import astro_pair, label, load, utc
 def events_from_rows(table: pa.Table) -> tuple[list[tuple[bytes, bytes, int]], dict]:
     """`(child, parent, tai_ns)` at every first sighting and parent change, plus per-entity
     row stats. Rows are ordered by epoch per entity (ties keep file order, as the ledger does)."""
-    ids = id_bytes(table.column("entity_id"))
+    ids = id_bytes(table.column("id"))
     frames = id_bytes(sts_field(table, "frame_id"))
     t = (sts_field(table, "duration_centuries").to_numpy().astype(np.int64) * CENTURY_NS
          + sts_field(table, "duration_ns").to_numpy().astype(np.int64))

@@ -34,7 +34,7 @@ class Pose:
 
 def decode_state(table: pa.Table, names: dict[bytes, str], t0_ns: int) -> dict[str, Pose]:
     """`current_state` rows → `Pose` by name. Rows must be in metres on the venue frame."""
-    ids = id_bytes(table.column("entity_id"))
+    ids = id_bytes(table.column("id"))
     pos = positions(table)
     q = sts_field(table, "quaternion").flatten().to_numpy().reshape(-1, 4)
     v = table.column("velocity").combine_chunks().flatten().to_numpy().reshape(-1, 3)

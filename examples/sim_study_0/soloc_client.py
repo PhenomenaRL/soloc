@@ -197,6 +197,11 @@ PUT_CHUNK_ROWS = 65536
 ENTITIES = "entities"  # the sim's table, seeded by config.toml
 
 
+def saved_table(ledger_dir: Path, name: str = ENTITIES) -> pa.Table:
+    """One table of a saved ledger directory, memory-mapped."""
+    return pa.ipc.open_file(pa.memory_map(str(ledger_dir / "tables" / f"{name}.arrow"))).read_all()
+
+
 class SolocClient:
     def __init__(self, url: str = "grpc://localhost:50051"):
         self.flight = fl.FlightClient(url)
@@ -269,7 +274,7 @@ class SolocClient:
         The `merge_ledger` action does the same for a directory on the server's machine."""
         path = Path(path)
         for name in pa.ipc.open_file(path / "manifest.arrow").read_all().column("table").to_pylist():
-            rows = pa.ipc.open_file(pa.memory_map(str(path / "tables" / f"{name}.arrow"))).read_all()
+            rows = saved_table(path, name)
             # The shape is the contract: a same-shape table may have another name here.
             target = next((n for n, s in self.table_schemas().items() if s.equals(rows.schema)), None)
             if target is None:

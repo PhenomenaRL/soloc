@@ -62,7 +62,7 @@ class Data:
     def __init__(self, client: SolocClient):
         self.client = client
         self.rows = client.query_all()
-        self.ids = np.array(id_bytes(self.rows.column("entity_id")), dtype=object)
+        self.ids = np.array(id_bytes(self.rows.column("id")), dtype=object)
         self.frames = np.array(id_bytes(sts_field(self.rows, "frame_id")), dtype=object)
         self.t0_ns = tai_ns_from_utc(sc.T0)
         self.t_ns = epochs_ns(self.rows)
@@ -133,7 +133,7 @@ def main():
 
     # -- roster ---------------------------------------------------------------------------
     state = client.current_state()
-    state_ids = set(id_bytes(state.column("entity_id")))
+    state_ids = set(id_bytes(state.column("id")))
     members = {**{k: {e.id for e in v} for k, v in fleet_models.items()}, "bodies": set(body_by_id)}
     for name, ids in members.items():
         if fleets[name] and name not in ("marks", "fire", "boxes"):
@@ -756,7 +756,7 @@ def check_arm(d: Data, arm, truth_path: Path):
           f"{len(arm.boxes)} boxes, max jump {grasp * 1e9:.1f} nm at grasp, {release * 1e9:.1f} nm at release")
 
     state = d.client.current_state([b.id for b in arm.boxes] + [l.id for l in arm.links])
-    ids = id_bytes(state.column("entity_id"))
+    ids = id_bytes(state.column("id"))
     frames = id_bytes(sts_field(state, "frame_id"))
     q_now = sts_field(state, "quaternion").flatten().to_numpy().reshape(-1, 4)
     on_b = sum(f == arm.boxes[0].b_id for i, f in zip(ids, frames) if i in {b.id for b in arm.boxes})

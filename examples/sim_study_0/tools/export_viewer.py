@@ -1,7 +1,7 @@
 """Writes a standalone 3D viewer of a saved sim ledger: one HTML file with the tracks, the body
 ephemerides, the coastlines and three.js inlined, so it opens offline by double-click.
 
-    python -m tools.export_viewer out/sim_study_0.arrow     # → out/sim_study_0_3d.html
+    python -m tools.export_viewer out/sim_study_0     # → out/sim_study_0_3d.html
 
 The viewer is one scene, nested the way the ledger's frames are:
 - ICRF holds the Sun and planets on their orbits. Craft stored in ICRF are drawn about the Sun.
@@ -96,7 +96,7 @@ def quat_matrix(q) -> np.ndarray:
 
 class Rows:
     def __init__(self, table):
-        self.ids = np.array(id_bytes(table.column("entity_id")), dtype=object)
+        self.ids = np.array(id_bytes(table.column("id")), dtype=object)
         self.frames = np.array(id_bytes(sts_field(table, "frame_id")), dtype=object)
         t_ns = (sts_field(table, "duration_centuries").to_numpy().astype(np.int64) * CENTURY_NS
                 + sts_field(table, "duration_ns").to_numpy().astype(np.int64))
@@ -504,7 +504,7 @@ def main():
     html = (TEMPLATE.read_text()
             .replace("/*THREE_JS*/", THREE_JS.read_text())
             .replace("/*DATA_JSON*/", json.dumps(data, separators=(",", ":"))))
-    out = args.out or args.path.with_name(args.path.name.removesuffix(".arrow") + "_3d.html")
+    out = args.out or args.path.with_name(args.path.name + "_3d.html")
     out.write_text(html)
     n = sum(len(c["tracks"]) for c in contexts)
     print(f"{out}  ({out.stat().st_size / 1e6:.1f} MB, {len(bodies)} bodies, {n} tracks)")
