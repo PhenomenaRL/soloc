@@ -478,6 +478,7 @@ impl<'a> PoseColumns<'a> {
     }
 
     /// The entity id at `row`, or `None` if those 16 bytes are not a valid id.
+    #[inline]
     pub(crate) fn id_at(&self, row: usize) -> Option<PrescribedId> {
         id_at(self.ids, row).ok()
     }
