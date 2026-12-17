@@ -1,5 +1,11 @@
 //! Coordinate conversion for WGS84 GPS positions.
 
+use anise::constants::frames::EARTH_ITRF93;
+use anise::prelude::{Almanac, Epoch, Frame};
+use nalgebra::Vector3;
+
+use crate::ephemeris::frame_pair;
+
 // WGS84 defining ellipsoid parameters.
 // https://earth-info.nga.mil/index.php?action=wgs84&dir=wgs84
 
@@ -55,9 +61,48 @@ pub fn wgs84_to_ecef_m(
     Ok([x, y, z])
 }
 
+/// Converts WGS84 latitude and longitude (degrees) and ellipsoidal height (metres)
+/// into `[x, y, z]` metres in a named Earth-centred frame at the observation epoch.
+///
+/// For ordinary GPS tracking, this treats WGS84 ECEF coordinates as ITRF93.
+/// This approximation omits realization- and epoch-dependent datum corrections.
+/// An ITRF93 result needs no kernels. For GCRF (EME2000), load an Earth BPC
+/// covering the epoch. For IAU_EARTH (Earth), also load planetary constants.
+pub fn wgs84_to_frame_m(
+    latitude_deg: f64,
+    longitude_deg: f64,
+    ellipsoidal_height_m: f64,
+    epoch: Epoch,
+    target_frame_name: &str,
+    almanac: &Almanac,
+) -> Result<[f64; 3], String> {
+    let (origin, orientation) = frame_pair(target_frame_name)
+        .ok_or_else(|| format!("Unknown astronomical frame '{target_frame_name}'"))?;
+    let target = Frame::new(origin, orientation);
+    if !EARTH_ITRF93.ephem_origin_match(target) {
+        return Err(format!(
+            "GPS conversion requires an Earth-centred frame, got '{target_frame_name}'"
+        ));
+    }
+
+    let ecef_m = wgs84_to_ecef_m(latitude_deg, longitude_deg, ellipsoidal_height_m)?;
+    let rotation = almanac
+        .rotate(EARTH_ITRF93, target, epoch)
+        .map_err(|error| {
+            format!("Rotation from ITRF93 to '{target_frame_name}' failed at {epoch}: {error}")
+        })?;
+    let position_m = rotation.rot_mat * Vector3::from(ecef_m);
+    if !position_m.iter().all(|coordinate| coordinate.is_finite()) {
+        return Err(format!(
+            "Rotation from ITRF93 to '{target_frame_name}' produced non-finite coordinates at {epoch}"
+        ));
+    }
+    Ok([position_m.x, position_m.y, position_m.z])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::wgs84_to_ecef_m;
+    use super::{Almanac, Epoch, wgs84_to_ecef_m, wgs84_to_frame_m};
 
     // Earths polar radius
     const POLAR_RADIUS_M: f64 = 6_356_752.314_245_179;
@@ -169,6 +214,37 @@ mod tests {
         for height_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let result = wgs84_to_ecef_m(0.0, 0.0, height_m);
             assert!(result.is_err(), "accepted height {height_m}");
+        }
+    }
+
+    #[test]
+    fn itrf93_returns_ecef_without_kernels() {
+        let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
+        let expected = wgs84_to_ecef_m(45.0, -75.0, 120.0).unwrap();
+        let actual =
+            wgs84_to_frame_m(45.0, -75.0, 120.0, epoch, "ITRF93", &Almanac::default()).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn rejects_unknown_and_non_earth_frames() {
+        let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
+        let almanac = Almanac::default();
+        let unknown = wgs84_to_frame_m(0.0, 0.0, 0.0, epoch, "UNKNOWN", &almanac).unwrap_err();
+        assert!(unknown.contains("Unknown astronomical frame"), "{unknown}");
+        // ICRF uses the same axes as GCRF but its origin is the solar system barycentre.
+        let wrong_origin = wgs84_to_frame_m(0.0, 0.0, 0.0, epoch, "ICRF", &almanac).unwrap_err();
+        assert!(wrong_origin.contains("Earth-centred"), "{wrong_origin}");
+    }
+
+    #[test]
+    fn missing_orientation_reports_frame_and_epoch() {
+        let epoch = Epoch::from_gregorian_tai_at_midnight(2025, 1, 1);
+        for target in ["GCRF", "IAU_EARTH"] {
+            let error =
+                wgs84_to_frame_m(0.0, 0.0, 0.0, epoch, target, &Almanac::default()).unwrap_err();
+            assert!(error.contains(target), "{error}");
+            assert!(error.contains(&epoch.to_string()), "{error}");
         }
     }
 }
