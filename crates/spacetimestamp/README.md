@@ -51,21 +51,20 @@ column named `spacetimestamp` and adds the physical state of a tracked entity.
 
 ## Extending the schema
 
-Define your own top-level schema by implementing the `SpaceTimestampSchema` trait. The only rules
-are that it must embed a `spacetimestamp` struct column and carry a non-nullable `id` column
-(`ID_COLUMN`) that works with the Identity system (see below).
+Any Arrow schema works if it embeds the `spacetimestamp` struct column and carries a
+non-nullable `id` column (`ID_COLUMN`) that works with the Identity system (see below). Beside
+`entity_schema()`, the crate ships `pose_schema()` (`id` + `spacetimestamp`) and
+`temperature_schema()` (plus `temperature_k`):
 
 ```rust
-use spacetimestamp::schemas::SpaceTimestampSchema;
+use spacetimestamp::{identity::id_field, schema::sts_field};
 
-impl SpaceTimestampSchema for MySchema {
-    fn schema() -> arrow::datatypes::SchemaRef { /* id_field("id") + sts_schema()'s fields + your own */ }
-}
+let my_schema = Arc::new(Schema::new(vec![id_field("id"), sts_field(), /* your own fields */]));
 ```
 
-The whole topology/ledger machinery is generic over any implementor
-(`Ledger::for_schema::<MySchema>()`), and `validate_sts_schema` / `validate_id_schema` check the
-embedded struct and the id without constraining your additions.
+The whole topology/ledger machinery is generic over such schemas (a ledger holds one table per
+schema), and `validate_sts_schema` / `validate_id_schema` check the embedded struct and the id
+without constraining your additions.
 
 ### Vocabularies (self-describing codes)
 

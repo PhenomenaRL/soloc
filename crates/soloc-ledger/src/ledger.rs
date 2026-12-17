@@ -9,7 +9,7 @@
 //! ([`Ledger::set_memory_limit`]) the oldest segments are evicted, keeping each entity's
 //! latest row, so the ledger holds a rolling window of recent history.
 
-use arrow::array::{Array, BooleanBuilder};
+use arrow::array::Array;
 use arrow::datatypes::{Field, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use hifitime::{Duration, Epoch};
@@ -18,11 +18,9 @@ use std::path::{Path, PathBuf};
 
 use anise::prelude::Almanac;
 use spacetimestamp::ephemeris::j2000_tai;
-use spacetimestamp::identity::{
-    ID_COLUMN, IdMap, IdSet, NameRegistry, PrescribedId, id_at, registry_schema,
-};
+use spacetimestamp::identity::{IdMap, IdSet, NameRegistry, PrescribedId, registry_schema};
 use spacetimestamp::ipc;
-use spacetimestamp::query::{SpatiotemporalFilter, apply_boolean_mask};
+use spacetimestamp::query::SpatiotemporalFilter;
 use spacetimestamp::schema::StsColumns;
 use spacetimestamp::topology::TransformTree;
 use spacetimestamp::transforms::{
@@ -33,9 +31,7 @@ use spacetimestamp::validation::{
 };
 use spacetimestamp::vocabulary::{EstimateType, LengthUnit};
 
-use spacetimestamp::schemas::SpaceTimestampSchema;
-
-use crate::table::{PoseColumns, Segment, Table, id_column_of};
+use crate::table::{PoseColumns, Segment, Table};
 
 /// The largest segment the ledger holds with no memory limit: the tail seals when it holds
 /// more bytes than this, so a few large appends still produce bounded segments. Under a limit
@@ -51,22 +47,32 @@ const SEGMENTS_PER_LIMIT: usize = 8;
 /// Rows older than (latest stored timestamp − this window) are excluded.
 const CURRENT_STATE_WINDOW_NS: u64 = 3_600 * 1_000_000_000; // 1 hour
 
+/// How many conflicting entities an ownership error names before summarising the rest.
+const CLASHES_SHOWN: usize = 5;
+
+/// The table [`Ledger::load_ipc`] and the other single-file loaders put rows in.
+const LOADED_TABLE: &str = "entities";
+
 /// An append-only store of [`RecordBatch`]es forming the soloc Universal Ledger.
 ///
-/// Schema-agnostic: works with any Arrow schema that has an [`ID_COLUMN`] and embeds a
-/// spacetimestamp struct column. The schema is fixed and validated at construction.
+/// Rows live in named tables, one per schema. Each schema has an
+/// [`ID_COLUMN`](spacetimestamp::identity::ID_COLUMN) and embeds a
+/// spacetimestamp struct column; an appended batch goes to the table of its schema's shape,
+/// and an entity's rows all live in one table. Time, topology and queries are ledger-wide.
 ///
-/// eg. for the standard entity schema, construct with:
 /// ```
 /// use soloc_ledger::schemas::entity::entity_schema;
 /// use soloc_ledger::ledger::Ledger;
 ///
-/// let ledger = Ledger::new(&entity_schema()).unwrap();
+/// let mut ledger = Ledger::new();
+/// ledger.add_table("entities", &entity_schema()).unwrap();
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Ledger {
-    /// The stored rows.
-    table: Table,
+    /// The stored rows, one table per schema, in creation order.
+    tables: Vec<Table>,
+    /// Each entity's table, as an index into `tables`.
+    owner: IdMap<usize>,
     /// Byte budget for `resident_bytes`, enforced by eviction. `None` keeps every row.
     memory_limit: Option<usize>,
     /// Set once the over-budget warning has been logged, so it is not repeated on every
@@ -111,31 +117,76 @@ pub(crate) struct LatestPose {
 }
 
 impl Ledger {
-    /// Creates an empty ledger from `schema`, which needs a `"spacetimestamp"` struct with all
-    /// required STS fields and a valid [`ID_COLUMN`].
-    pub fn new(schema: &SchemaRef) -> Result<Self, String> {
+    /// Creates an empty ledger with no tables.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds table `name` for `schema`. Re-adding the same name and shape is a no-op.
+    ///
+    /// Errors if `name` is not non-empty lowercase `[a-z0-9_]`, if `schema` lacks a
+    /// `"spacetimestamp"` struct or a valid `id` column, or if it clashes with a table:
+    /// the same name with another shape, or the same shape under another name.
+    pub fn add_table(&mut self, name: &str, schema: &SchemaRef) -> Result<(), String> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(format!(
+                "table name '{name}' must be non-empty lowercase letters, digits or '_'"
+            ));
+        }
         Self::validate_schema(schema)?;
-        Ok(Self::from_parts(schema.clone()))
+        if let Some(table) = self.tables.iter().find(|t| t.name == name) {
+            return match same_shape(&table.schema, schema) {
+                true => Ok(()),
+                false => Err(format!("table '{name}' already exists with another schema")),
+            };
+        }
+        if let Some(table) = self.tables.iter().find(|t| same_shape(&t.schema, schema)) {
+            return Err(format!(
+                "table '{}' already has this schema; a schema belongs to one table",
+                table.name
+            ));
+        }
+        self.tables.push(Table::new(name, schema.clone()));
+        Ok(())
     }
 
-    /// Creates an empty ledger from a [`SpaceTimestampSchema`] implementor.
-    ///
-    /// This is the preferred constructor when working with a known schema type:
-    ///
-    /// ```
-    /// use soloc_ledger::schemas::entity::EntitySchema;
-    /// use soloc_ledger::ledger::Ledger;
-    ///
-    /// let ledger = Ledger::for_schema::<EntitySchema>()?;
-    /// # Ok::<(), String>(())
-    /// ```
-    pub fn for_schema<S: SpaceTimestampSchema>() -> Result<Self, String> {
-        Self::new(&S::schema())
+    /// The table names, in creation order.
+    pub fn table_names(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(|t| t.name.as_str())
     }
 
-    /// Returns the Arrow schema this ledger was created with.
-    pub fn schema(&self) -> &SchemaRef {
-        &self.table.schema
+    /// The schema of table `name`, or `None` if there is no such table.
+    pub fn schema(&self, name: &str) -> Option<&SchemaRef> {
+        self.tables
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| &t.schema)
+    }
+
+    /// The indices of `names`, or of every table for `None`. Errors on an unknown name.
+    fn select(&self, names: Option<&[&str]>) -> Result<Vec<usize>, String> {
+        let Some(names) = names else {
+            return Ok((0..self.tables.len()).collect());
+        };
+        names
+            .iter()
+            .map(|name| {
+                self.tables
+                    .iter()
+                    .position(|t| t.name == *name)
+                    .ok_or_else(|| self.unknown_table(name))
+            })
+            .collect()
+    }
+
+    /// The error for a table name that does not exist, listing the ones that do.
+    fn unknown_table(&self, name: &str) -> String {
+        let names: Vec<&str> = self.table_names().collect();
+        format!("no table '{name}'; tables: {names:?}")
     }
 
     /// Returns this ledger's display-name registry.
@@ -166,25 +217,30 @@ impl Ledger {
     }
 
     /// Validates that `schema` has a `"spacetimestamp"` struct with all required STS fields
-    /// and a valid [`ID_COLUMN`].
+    /// and a valid `id` column.
     fn validate_schema(schema: &SchemaRef) -> Result<(), String> {
         validate_sts_schema(schema)?;
         validate_id_schema(schema)
     }
 
-    /// Validates and appends a batch to the ledger, normalizing all timestamps to TAI.
+    /// Validates and appends a batch to the table of its schema's shape, normalizing all
+    /// timestamps to TAI.
     ///
     /// Validation checks `timescale_id` and `frame_id` values against hifitime and anise
-    /// standards. Returns `Err` if any value is unrecognized, & the ledger is unchanged.
+    /// standards. Returns `Err` if any value is unrecognized, if no table has the batch's
+    /// schema, or if an entity in it already lives in another table; the ledger is then
+    /// unchanged.
     ///
     /// Rows whose `timescale_id` is already `TAI` are passed through with no allocation.
     /// Rows in other timescales (UTC, GPS, TDB, …) are converted to TAI-relative
     /// `(duration_centuries, duration_ns)`. After this call all stored data is TAI.
     pub fn append(&mut self, batch: RecordBatch) -> Result<(), String> {
-        let batch = conform_to_schema(batch, &self.table.schema)?;
+        let idx = self.route(&batch.schema())?;
+        let batch = conform_to_schema(batch, &self.tables[idx].schema)?;
         validate_spacetimestamp_batch(&batch)?;
         // Measured before anything is mutated, so a failure here leaves the ledger unchanged.
         let segment = Segment::new(normalize_batch_to_tai(&batch)?)?;
+        self.check_owners(&segment, idx)?;
 
         // Topology is derived from the *normalised* rows so every epoch compared is on the
         // TAI scale. A batch that would introduce a cycle, or that names a frame which
@@ -192,16 +248,83 @@ impl Ledger {
         // so a rejected batch leaves the tree untouched and nothing is pushed below.
         let outcome = self.transform_tree.ingest_batch(&segment.batch)?;
         self.update_pose_cache(&segment.batch, outcome.latest_rows);
+        for &id in segment.index.keys() {
+            self.owner.insert(id, idx);
+        }
 
-        self.push_segment(segment);
+        self.push_segment(idx, segment);
         Ok(())
     }
 
-    /// Rebuilds `transform_tree` and `latest_pose` from the batches already in `self`.
+    /// The table whose schema has `schema`'s shape.
+    fn route(&self, schema: &SchemaRef) -> Result<usize, String> {
+        self.tables
+            .iter()
+            .position(|t| same_shape(&t.schema, schema))
+            .ok_or_else(|| {
+                let names: Vec<&str> = self.table_names().collect();
+                format!("batch schema matches no table; tables: {names:?}")
+            })
+    }
+
+    /// Rejects `segment`, bound for table `idx`, if any of its entities lives in another table.
+    fn check_owners(&self, segment: &Segment, idx: usize) -> Result<(), String> {
+        let clashes: Vec<(PrescribedId, usize)> = segment
+            .index
+            .keys()
+            .filter_map(|&id| {
+                let owner = *self.owner.get(&id)?;
+                (owner != idx).then_some((id, owner))
+            })
+            .collect();
+        if clashes.is_empty() {
+            return Ok(());
+        }
+        let mut shown: Vec<String> = clashes
+            .iter()
+            .take(CLASHES_SHOWN)
+            .map(|&(id, owner)| {
+                format!(
+                    "'{}' (table '{}')",
+                    self.display(id),
+                    self.tables[owner].name
+                )
+            })
+            .collect();
+        if clashes.len() > CLASHES_SHOWN {
+            shown.push(format!("and {} more", clashes.len() - CLASHES_SHOWN));
+        }
+        Err(format!(
+            "an entity lives in one table; {} in this batch for table '{}' already live in \
+             another: {}",
+            clashes.len(),
+            self.tables[idx].name,
+            shown.join(", ")
+        ))
+    }
+
+    /// Rebuilds `owner`, `transform_tree` and `latest_pose` from the batches already in `self`.
     ///
-    /// Errors if the stored data contains a cycle, which a ledger built through `append`
-    /// cannot produce; a file that trips this was written by something that bypassed it.
+    /// Errors if an entity has rows in two tables, or if the stored data contains a cycle,
+    /// which a ledger built through `append` cannot produce; a file that trips this was
+    /// written by something that bypassed it.
     fn rebuild_derived_state(&mut self) -> Result<(), String> {
+        for (idx, table) in self.tables.iter().enumerate() {
+            for segment in table.all_segments() {
+                for &id in segment.index.keys() {
+                    if let Some(other) = self.owner.insert(id, idx)
+                        && other != idx
+                    {
+                        return Err(format!(
+                            "'{}' has rows in tables '{}' and '{}'",
+                            self.names.display(id),
+                            self.tables[other].name,
+                            table.name
+                        ));
+                    }
+                }
+            }
+        }
         // Cloned (cheap, `Arc`s) so the ingest below can mutate self.
         let batches: Vec<RecordBatch> = self.all_batches().cloned().collect();
         for batch in &batches {
@@ -211,14 +334,14 @@ impl Ledger {
         Ok(())
     }
 
-    /// Every stored segment in insertion order: pinned, then sealed, then tail.
+    /// Every stored segment: table by table, each pinned, then sealed, then tail.
     fn all_segments(&self) -> impl Iterator<Item = &Segment> {
-        self.table.all_segments()
+        self.tables.iter().flat_map(Table::all_segments)
     }
 
     /// Every stored batch, in the order of [`Ledger::all_segments`].
     fn all_batches(&self) -> impl Iterator<Item = &RecordBatch> {
-        self.table.all_batches()
+        self.all_segments().map(|s| &s.batch)
     }
 
     /// Drops the pose cache, forcing [`Ledger::resolve_frame_at`] down its indexed path.
@@ -257,19 +380,19 @@ impl Ledger {
         }
     }
 
-    /// Adds `segment` to the tail, seals the tail if it has grown past a threshold, then
-    /// evicts down to the memory limit.
-    fn push_segment(&mut self, segment: Segment) {
+    /// Adds `segment` to table `idx`'s tail, seals the tail if it has grown past a threshold,
+    /// then evicts down to the memory limit.
+    fn push_segment(&mut self, idx: usize, segment: Segment) {
         let target = self.segment_target();
-        self.table.push(segment, target);
+        self.tables[idx].push(segment, target);
         self.enforce_memory_limit();
     }
 
     /// Caps [`Ledger::resident_bytes`] at `limit` by evicting the oldest data, or lifts the
     /// cap with `None`. Applies immediately.
     ///
-    /// Eviction drops whole sealed segments, oldest `max_epoch` first, and evicted rows are
-    /// gone. Each entity's latest row is kept ("pinned"), so `current_state` and
+    /// Eviction drops whole sealed segments, oldest `max_epoch` first across all tables, and
+    /// evicted rows are gone. Each entity's latest row is kept ("pinned"), so `current_state` and
     /// present-epoch transforms still see every entity, and the topology log is trimmed to
     /// the window that remains. The unsealed tail is never evicted, so the ledger can stay
     /// over budget by up to the tail plus the pinned rows.
@@ -284,7 +407,9 @@ impl Ledger {
         self.memory_limit = limit;
         self.over_budget_warned = false;
         let target = self.segment_target();
-        self.table.split_sealed_segments(target);
+        for table in &mut self.tables {
+            table.split_sealed_segments(target);
+        }
         self.enforce_memory_limit();
         Ok(())
     }
@@ -304,7 +429,7 @@ impl Ledger {
         };
         let mut evicted = false;
         while self.resident_bytes() > limit {
-            let stopped = match self.table.evict_oldest_segment(&self.latest_pose) {
+            let stopped = match self.evict_oldest_segment() {
                 Ok(true) => {
                     evicted = true;
                     continue;
@@ -329,9 +454,22 @@ impl Ledger {
         }
     }
 
-    /// The epoch the ledger holds in full from: the oldest row outside `pinned`.
+    /// Evicts the sealed segment with the oldest `max_epoch` in any table (the earlier table
+    /// on a tie). Returns `false` if no table has a sealed segment. On error nothing has
+    /// changed.
+    fn evict_oldest_segment(&mut self) -> Result<bool, String> {
+        let oldest = (self.tables.iter().enumerate())
+            .filter_map(|(i, t)| Some((t.oldest_sealed_epoch()?, i)))
+            .min();
+        let Some((_, idx)) = oldest else {
+            return Ok(false);
+        };
+        self.tables[idx].evict_oldest_segment(&self.latest_pose)
+    }
+
+    /// The epoch the ledger holds in full from: the oldest row outside `pinned`, in any table.
     fn window_start(&self) -> Option<Duration> {
-        self.table.window_start()
+        self.tables.iter().filter_map(Table::window_start).min()
     }
 
     /// Returns `true` if `entity_id` has a place in this ledger's topology, i.e. some
@@ -353,54 +491,54 @@ impl Ledger {
     /// Bytes held by the stored batches, each underlying allocation counted once. This is
     /// what the memory limit bounds; the process uses more (see [`Ledger::set_memory_limit`]).
     pub fn resident_bytes(&self) -> usize {
-        self.table.resident_bytes
+        self.tables.iter().map(|t| t.resident_bytes).sum()
     }
 
-    /// Filters all batches and returns the matching rows as a single concatenated
-    /// [`RecordBatch`].
+    /// Filters the batches of `tables` (`None` = all) and returns each table's matching rows
+    /// as one concatenated [`RecordBatch`], in table order. Tables with no match are left out.
     ///
     /// Uses [`spacetimestamp::query::filter_batch`] internally, so the same frame-uniformity
     /// rules apply: spatial filters require all rows to be in the same frame.
     ///
-    /// Returns an empty batch (correct schema, 0 rows) when there are no matches. A segment
-    /// whose epoch range misses the filter's time range is skipped unread.
-    pub fn query(&self, filter: &SpatiotemporalFilter) -> Result<RecordBatch, String> {
+    /// A segment whose epoch range misses the filter's time range is skipped unread. Errors
+    /// for an empty ledger or an unknown table name.
+    pub fn query(
+        &self,
+        filter: &SpatiotemporalFilter,
+        tables: Option<&[&str]>,
+    ) -> Result<Vec<(String, RecordBatch)>, String> {
         if self.is_empty() {
             return Err("Ledger is empty".to_string());
         }
-        self.table.query(filter)
+        let mut found = Vec::new();
+        for idx in self.select(tables)? {
+            let table = &self.tables[idx];
+            let rows = table.query(filter)?;
+            if rows.num_rows() > 0 {
+                found.push((table.name.clone(), rows));
+            }
+        }
+        Ok(found)
     }
 
-    /// Lazily yields filtered batches one at a time without concatenation.
+    /// Lazily yields filtered batches one at a time without concatenation, table by table
+    /// (`None` = all), each with its table's name.
     ///
     /// This is the preferred API for streaming data to eg. a UI renderer. the first
     /// matching batch is yielded immediately rather than waiting for a full ledger scan.
-    /// A segment whose epoch range misses the filter's time range yields nothing.
+    /// A segment whose epoch range misses the filter's time range yields nothing. Errors
+    /// for an unknown table name.
     pub fn stream_query<'a>(
         &'a self,
         filter: &'a SpatiotemporalFilter,
-    ) -> impl Iterator<Item = Result<RecordBatch, String>> + 'a {
-        self.table.stream_query(filter)
-    }
-
-    /// Returns the most recent batch in the ledger, optionally filtered to specific entity IDs.
-    pub fn latest_snapshot(&self, entity_ids: Option<&[PrescribedId]>) -> Option<RecordBatch> {
-        let last = self.all_batches().last()?;
-
-        let Some(ids) = entity_ids else {
-            return Some(last.clone());
-        };
-
-        let entity_col = id_column_of(last.column_by_name(ID_COLUMN)?, ID_COLUMN)?;
-
-        let mut mask = BooleanBuilder::with_capacity(last.num_rows());
-        for row in 0..last.num_rows() {
-            // A row whose id will not decode matches nothing, so it is filtered out.
-            let matched = id_at(entity_col, row).is_ok_and(|id| ids.contains(&id));
-            mask.append_value(matched);
-        }
-
-        apply_boolean_mask(last, &mask.finish()).ok()
+        tables: Option<&[&str]>,
+    ) -> Result<impl Iterator<Item = (&'a str, Result<RecordBatch, String>)> + 'a, String> {
+        Ok(self.select(tables)?.into_iter().flat_map(move |idx| {
+            let table = &self.tables[idx];
+            table
+                .stream_query(filter)
+                .map(move |batch| (table.name.as_str(), batch))
+        }))
     }
 
     /// Transforms `batch` into `target`, resolving entity frame chains against this ledger's
@@ -460,13 +598,14 @@ impl Ledger {
             return Some(cached.pose);
         }
 
-        // Slow path: the query predates the entity's latest row. Each segment's index gives
-        // the entity's last decodable row at or before the query. Segments go in insertion
-        // order and only a strictly later epoch replaces `best`, so an equal-epoch tie keeps
-        // the first row stored.
+        // Slow path: the query predates the entity's latest row. Each segment of the entity's
+        // table indexes its last decodable row at or before the query. Segments go in
+        // insertion order and only a strictly later epoch replaces `best`, so an equal-epoch
+        // tie keeps the first row stored.
+        let table = &self.tables[*self.owner.get(&entity_id)?];
         let mut best: Option<(Duration, ParentPose)> = None;
 
-        for segment in self.all_segments() {
+        for segment in table.all_segments() {
             let Some(rows) = segment.index.get(&entity_id) else {
                 continue;
             };
@@ -568,6 +707,24 @@ impl Ledger {
         self.names.merge_batches(&batches)
     }
 
+    /// The ledger's one table: single-file persistence holds exactly one.
+    fn only_table(&self) -> Result<&Table, String> {
+        match self.tables.as_slice() {
+            [table] => Ok(table),
+            tables => Err(format!(
+                "single-file persistence needs exactly one table, found {}",
+                tables.len()
+            )),
+        }
+    }
+
+    /// An empty ledger with one table, [`LOADED_TABLE`], for `schema`.
+    fn with_loaded_table(schema: &SchemaRef) -> Result<Self, String> {
+        let mut ledger = Self::new();
+        ledger.add_table(LOADED_TABLE, schema)?;
+        Ok(ledger)
+    }
+
     /// Every stored batch as its own IPC batch, in insertion order. Nothing is concatenated,
     /// so saving costs no second copy of the ledger.
     fn batches_for_ipc(&self) -> Vec<RecordBatch> {
@@ -575,7 +732,7 @@ impl Ledger {
     }
 
     /// Serializes all batches to an Arrow IPC file at `path`, and the name registry to a
-    /// sibling file beside it (see [`names_sibling_path`]).
+    /// sibling file beside it (see [`names_sibling_path`]). Needs exactly one table.
     pub fn save_ipc(&self, path: &Path) -> Result<(), String> {
         if self.is_empty() {
             return Err(
@@ -584,7 +741,7 @@ impl Ledger {
             );
         }
 
-        ipc::write_file(path, &self.batches_for_ipc(), &self.table.schema)?;
+        ipc::write_file(path, &self.batches_for_ipc(), &self.only_table()?.schema)?;
 
         let names_path = names_sibling_path(path);
         std::fs::write(&names_path, self.names_to_ipc_bytes()?).map_err(|e| {
@@ -597,7 +754,8 @@ impl Ledger {
         Ok(())
     }
 
-    /// Writes the ledger's schema to an Arrow IPC file with zero data batches.
+    /// Writes the ledger's schema to an Arrow IPC file with zero data batches. Needs exactly
+    /// one table.
     ///
     /// The file can be read back by [`Ledger::load_schema_ipc`] or by any language that
     /// speaks Arrow IPC (Python `pyarrow`, Java, Go, …).
@@ -606,58 +764,68 @@ impl Ledger {
     /// `soloc-server` can call [`Ledger::load_schema_ipc`] at startup and be ready to
     /// accept data without any prior knowledge of the schema at the call-site.
     pub fn save_schema_ipc(&self, path: &Path) -> Result<(), String> {
-        ipc::write_file(path, &[], &self.table.schema)
+        ipc::write_file(path, &[], &self.only_table()?.schema)
     }
 
-    /// Reads the Arrow schema from an IPC file and returns an empty [`Ledger`] configured
-    /// with that schema.
+    /// Reads the Arrow schema from an IPC file and returns an empty [`Ledger`] with one table,
+    /// `entities`, for that schema.
     ///
     /// Pair with [`Ledger::save_schema_ipc`] for schema distribution (e.g. baking a
     /// schema file into a Docker image).
     pub fn load_schema_ipc(path: &Path) -> Result<Self, String> {
-        Self::new(&ipc::read_file_schema(path)?)
+        Self::with_loaded_table(&ipc::read_file_schema(path)?)
     }
 
     /// Serializes the ledger's schema to an in-memory Arrow IPC buffer with zero data batches.
+    /// Needs exactly one table.
     ///
     /// The bytes are in exactly the same format as [`Ledger::save_schema_ipc`] produces.
     /// Useful for transmitting a schema over the network or embedding it in another format
     /// without writing a temporary file.
     pub fn schema_to_ipc_bytes(&self) -> Result<Vec<u8>, String> {
-        ipc::write_bytes(&[], &self.table.schema)
+        ipc::write_bytes(&[], &self.only_table()?.schema)
     }
 
     /// Deserializes a schema from an in-memory Arrow IPC buffer and returns an empty
-    /// [`Ledger`] configured with that schema.
+    /// [`Ledger`] with one table, `entities`, for that schema.
     pub fn from_schema_ipc_bytes(bytes: &[u8]) -> Result<Self, String> {
-        Self::new(&ipc::read_bytes_schema(bytes)?)
+        Self::with_loaded_table(&ipc::read_bytes_schema(bytes)?)
     }
 
-    /// Returns the maximum stored timestamp as a J2000-relative [`Duration`], or `None`
-    /// if the ledger holds no rows.
+    /// Returns the maximum stored timestamp in any table as a J2000-relative [`Duration`],
+    /// or `None` if the ledger holds no rows.
     fn latest_stored_duration(&self) -> Option<Duration> {
-        self.table.latest_stored_duration()
+        self.tables
+            .iter()
+            .filter_map(Table::latest_stored_duration)
+            .max()
     }
 
-    /// Returns the single best pose per entity across the entire ledger.
+    /// Returns the single best pose per entity in `tables` (`None` = all), one batch per
+    /// table in table order. Tables with no such entity are left out.
     ///
     /// "Best" is determined by:
     /// 1. Most recent timestamp (highest `duration_centuries` / `duration_ns`).
     /// 2. For equal timestamps, source priority: `MEASURED` > `ESTIMATED` > `SIMULATED`.
-    /// 3. For equal timestamps and equal priority, later insertion order wins.
+    /// 3. For equal timestamps and equal priority, the first row found wins: pinned, then
+    ///    sealed, then tail rows, each in insertion order.
     ///
     /// `id_filter`: if `Some`, only rows whose id is in the set are included.
     ///
     /// `not_before`: rows whose timestamp is strictly before this epoch are excluded.
-    ///   When `None`, defaults to one hour before the latest stored timestamp.
+    ///   When `None`, defaults to one hour before the latest stored timestamp in any table.
+    ///
+    /// Errors for an empty ledger or an unknown table name.
     pub fn current_state(
         &self,
         id_filter: Option<&[PrescribedId]>,
         not_before: Option<Epoch>,
-    ) -> Result<RecordBatch, String> {
+        tables: Option<&[&str]>,
+    ) -> Result<Vec<(String, RecordBatch)>, String> {
         if self.is_empty() {
             return Err("Ledger is empty".to_string());
         }
+        let mut selected = self.select(tables)?;
 
         let cutoff: Option<Duration> = match not_before {
             Some(ep) => Some(ep - j2000_tai()),
@@ -666,7 +834,20 @@ impl Ledger {
                 .map(|latest| latest - Duration::from_parts(0, CURRENT_STATE_WINDOW_NS)),
         };
         let id_filter_set: Option<IdSet> = id_filter.map(|ids| ids.iter().copied().collect());
-        self.table.current_state(id_filter_set.as_ref(), cutoff)
+        // Only the tables that own a requested id can hold its rows.
+        if let Some(ids) = &id_filter_set {
+            selected.retain(|idx| ids.iter().any(|id| self.owner.get(id) == Some(idx)));
+        }
+
+        let mut found = Vec::new();
+        for idx in selected {
+            let table = &self.tables[idx];
+            let rows = table.current_state(id_filter_set.as_ref(), cutoff)?;
+            if rows.num_rows() > 0 {
+                found.push((table.name.clone(), rows));
+            }
+        }
+        Ok(found)
     }
 
     /// Loads a ledger from an Arrow IPC file previously saved with [`Ledger::save_ipc`].
@@ -690,7 +871,7 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// Serializes all batches to an in-memory Arrow IPC buffer.
+    /// Serializes all batches to an in-memory Arrow IPC buffer. Needs exactly one table.
     pub fn save_ipc_to_bytes(&self) -> Result<Vec<u8>, String> {
         if self.is_empty() {
             return Err(
@@ -698,7 +879,7 @@ impl Ledger {
                     .to_string(),
             );
         }
-        ipc::write_bytes(&self.batches_for_ipc(), &self.table.schema)
+        ipc::write_bytes(&self.batches_for_ipc(), &self.only_table()?.schema)
     }
 
     /// Deserializes a ledger from an in-memory Arrow IPC buffer.
@@ -709,19 +890,8 @@ impl Ledger {
         Self::from_loaded(schema, batches, "IPC bytes")
     }
 
-    /// Assembles an empty ledger without validating `schema`.
-    fn from_parts(schema: SchemaRef) -> Self {
-        Self {
-            table: Table::new(schema),
-            memory_limit: None,
-            over_budget_warned: false,
-            transform_tree: TransformTree::new(),
-            latest_pose: IdMap::default(),
-            names: NameRegistry::new(),
-        }
-    }
-
     /// Validates a loaded schema, rejects an empty payload, and rebuilds the derived state.
+    /// The rows go in one table, `entities`.
     ///
     /// Each batch becomes a sealed segment as it stands, in saved order: nothing is copied,
     /// and all of it can be evicted. A loaded ledger has no memory limit yet; setting one
@@ -733,15 +903,15 @@ impl Ledger {
         batches: Vec<RecordBatch>,
         source: &str,
     ) -> Result<Self, String> {
-        Self::validate_schema(&schema)?;
         if batches.is_empty() {
             return Err(format!("{source} contained no record batches"));
         }
-        let mut ledger = Self::from_parts(schema);
+        let mut ledger = Self::with_loaded_table(&schema)?;
+        let table = &mut ledger.tables[0];
         for batch in batches {
             let segment = Segment::new(batch)?;
-            ledger.table.resident_bytes += segment.bytes;
-            ledger.table.segments.push(segment);
+            table.resident_bytes += segment.bytes;
+            table.segments.push(segment);
         }
         ledger.rebuild_derived_state()?;
         Ok(ledger)
@@ -755,33 +925,31 @@ pub fn names_sibling_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Relabels `batch` with the ledger's `schema` when the two differ only in field metadata,
-/// and rejects any other mismatch.
+/// Whether `a` and `b` have the same shape: the same fields in the same order, differing at
+/// most in field metadata (see [`same_but_metadata`]). Exact equality is checked first.
+fn same_shape(a: &SchemaRef, b: &SchemaRef) -> bool {
+    a == b
+        || (a.fields().len() == b.fields().len()
+            && (a.fields().iter())
+                .zip(b.fields())
+                .all(|(f, g)| same_but_metadata(f, g)))
+}
+
+/// Relabels `batch` with its table's `schema`, which has the same shape (see [`same_shape`])
+/// but may differ in field metadata.
 ///
-/// Every stored batch must carry the ledger schema exactly, or a later concat (`current_state`,
-/// `save_ipc`) fails for the whole ledger. pyarrow, for one, writes `arrow.uuid` fields with an
-/// empty `ARROW:extension:metadata`. The relabel swaps only the type, never the buffers.
+/// Every stored batch must carry its table's schema exactly, or a later concat
+/// (`current_state`, `save_ipc`) fails for the whole table. pyarrow, for one, writes
+/// `arrow.uuid` fields with an empty `ARROW:extension:metadata`. The relabel swaps only the
+/// type, never the buffers.
 fn conform_to_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, String> {
     if batch.schema() == *schema {
         return Ok(batch);
     }
-    let found = batch.schema();
-    let fields = schema.fields();
-    if found.fields().len() != fields.len()
-        || !found
-            .fields()
-            .iter()
-            .zip(fields)
-            .all(|(f, g)| same_but_metadata(f, g))
-    {
-        return Err(format!(
-            "batch schema does not match the ledger schema: expected {schema:?}, found {found:?}"
-        ));
-    }
     let columns = batch
         .columns()
         .iter()
-        .zip(fields)
+        .zip(schema.fields())
         .map(|(col, field)| {
             col.to_data()
                 .into_builder()
@@ -825,16 +993,19 @@ pub fn batch_references_entity_frames(batch: &RecordBatch) -> bool {
 mod tests {
     use super::*;
     use crate::table::{
-        SEGMENT_THRESHOLD, allocated_bytes, allocations, index_bytes, split_oversized,
-        within_target,
+        SEGMENT_THRESHOLD, allocated_bytes, allocations, id_column_of, index_bytes,
+        split_oversized, within_target,
     };
     use arrow::array::{FixedSizeBinaryArray, StringArray, StructArray, UInt8Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use hifitime::Duration;
     use spacetimestamp::ephemeris::j2000_tai;
+    use spacetimestamp::identity::id_at;
     use spacetimestamp::query::{SpatiotemporalFilter, filter_batch};
     use spacetimestamp::schema::STS_COLUMN;
-    use spacetimestamp::schema::{SpaceTimestampBuilder, sts_schema};
+    use spacetimestamp::schema::{SpaceTimestampBuilder, sts_field};
+    use spacetimestamp::schemas::pose::pose_schema;
+    use spacetimestamp::schemas::temperature::temperature_schema;
     use spacetimestamp::vocabulary::{EstimateType, TimeScaleCode, Vocabulary};
     use std::sync::Arc;
 
@@ -863,23 +1034,7 @@ mod tests {
         std::fs::remove_file(names_sibling_path(path)).ok();
     }
 
-    /// Schema matching make_batch(): an id and a spacetimestamp struct.
-    fn minimal_schema() -> SchemaRef {
-        let sts_ref = sts_schema();
-        Arc::new(
-            Schema::new(vec![
-                spacetimestamp::identity::id_field("id"),
-                Field::new(
-                    "spacetimestamp",
-                    DataType::Struct(sts_ref.fields().clone()),
-                    false,
-                ),
-            ])
-            .with_metadata(sts_ref.metadata().clone()),
-        )
-    }
-
-    /// Build a minimal single-row batch for `demo("probe")`.
+    /// Build a single-row pose batch for `demo("probe")`.
     fn make_batch(pos: [f64; 3], ns: u64) -> RecordBatch {
         let mut builder = SpaceTimestampBuilder::new(1);
         builder.append_spacetimestamp(
@@ -898,25 +1053,38 @@ mod tests {
         let struct_array = builder.finish_as_struct();
         let ids =
             FixedSizeBinaryArray::try_from_iter(std::iter::once(demo("probe").as_bytes())).unwrap();
-        RecordBatch::try_new(
-            minimal_schema(),
-            vec![Arc::new(ids), Arc::new(struct_array)],
-        )
-        .unwrap()
+        RecordBatch::try_new(pose_schema(), vec![Arc::new(ids), Arc::new(struct_array)]).unwrap()
     }
 
-    fn make_minimal_ledger() -> Ledger {
-        Ledger::new(&minimal_schema()).unwrap()
+    /// A ledger with one table, `poses`, for the pose schema.
+    fn make_pose_ledger() -> Ledger {
+        let mut ledger = Ledger::new();
+        ledger.add_table("poses", &pose_schema()).unwrap();
+        ledger
     }
 
+    /// A ledger with one table, `entities`, for the entity schema.
     fn make_entity_ledger() -> Ledger {
         use crate::schemas::entity::entity_schema;
-        Ledger::new(&entity_schema()).unwrap()
+        let mut ledger = Ledger::new();
+        ledger.add_table("entities", &entity_schema()).unwrap();
+        ledger
+    }
+
+    /// The batch of a result holding exactly one table.
+    fn only(found: Vec<(String, RecordBatch)>) -> RecordBatch {
+        let [(_, batch)] = <[_; 1]>::try_from(found).expect("exactly one table");
+        batch
+    }
+
+    /// The error `add_table` gives for `schema` on an empty ledger.
+    fn add_table_err(schema: &SchemaRef) -> String {
+        Ledger::new().add_table("t", schema).unwrap_err()
     }
 
     #[test]
     fn test_append_and_len() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         assert!(ledger.is_empty());
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 1000)).unwrap();
@@ -925,20 +1093,20 @@ mod tests {
 
     #[test]
     fn test_query_no_filter_returns_all_rows() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([10.0, 0.0, 0.0], 1000)).unwrap();
-        let result = ledger.query(&SpatiotemporalFilter::new()).unwrap();
+        let result = only(ledger.query(&SpatiotemporalFilter::new(), None).unwrap());
         assert_eq!(result.num_rows(), 2);
     }
 
     #[test]
     fn test_query_spatial_filter() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([1.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([100.0, 0.0, 0.0], 0)).unwrap();
         let filter = SpatiotemporalFilter::new().with_spatial([0.0, 0.0, 0.0], 5.0);
-        let result = ledger.query(&filter).unwrap();
+        let result = only(ledger.query(&filter, None).unwrap());
         assert_eq!(result.num_rows(), 1);
     }
 
@@ -948,42 +1116,34 @@ mod tests {
         let t1 = j2000 + Duration::from_parts(0, 400);
         let t2 = j2000 + Duration::from_parts(0, 600);
 
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 500)).unwrap();
         ledger.append(make_batch([2.0, 0.0, 0.0], 9999)).unwrap();
 
         let filter = SpatiotemporalFilter::new().with_time_range(t1, t2);
-        let result = ledger.query(&filter).unwrap();
+        let result = only(ledger.query(&filter, None).unwrap());
         assert_eq!(result.num_rows(), 1);
     }
 
     #[test]
     fn test_stream_query_yields_per_batch() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
         ledger.append(make_batch([1.0, 0.0, 0.0], 1000)).unwrap();
 
         let total_rows: usize = ledger
-            .stream_query(&SpatiotemporalFilter::new())
-            .filter_map(Result::ok)
+            .stream_query(&SpatiotemporalFilter::new(), None)
+            .unwrap()
+            .filter_map(|(_, b)| b.ok())
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(total_rows, 2);
     }
 
     #[test]
-    fn test_latest_snapshot_returns_last_batch() {
-        let mut ledger = make_minimal_ledger();
-        ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap();
-        ledger.append(make_batch([99.0, 0.0, 0.0], 9999)).unwrap();
-        let snap = ledger.latest_snapshot(None).unwrap();
-        assert_eq!(snap.num_rows(), 1);
-    }
-
-    #[test]
     fn test_seal_merges_batches_at_threshold() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         for i in 0..=SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
@@ -991,7 +1151,7 @@ mod tests {
         }
         assert_eq!(ledger.len(), 1);
         assert_eq!(
-            (ledger.table.segments.len(), ledger.table.tail.len()),
+            (ledger.tables[0].segments.len(), ledger.tables[0].tail.len()),
             (1, 0)
         );
     }
@@ -1005,20 +1165,20 @@ mod tests {
     /// buffers, so no row is ever copied twice.
     #[test]
     fn test_seal_never_recopies_a_sealed_segment() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         for i in 0..n {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
         }
-        let first = column_addr(&ledger.table.segments[0]);
+        let first = column_addr(&ledger.tables[0].segments[0]);
 
         for i in n..2 * n {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
         }
-        assert_eq!(ledger.table.segments.len(), 2);
-        assert_eq!(column_addr(&ledger.table.segments[0]), first);
-        assert_eq!(ledger.table.segments[0].batch.num_rows(), n);
-        assert_eq!(ledger.table.segments[1].batch.num_rows(), n);
+        assert_eq!(ledger.tables[0].segments.len(), 2);
+        assert_eq!(column_addr(&ledger.tables[0].segments[0]), first);
+        assert_eq!(ledger.tables[0].segments[0].batch.num_rows(), n);
+        assert_eq!(ledger.tables[0].segments[1].batch.num_rows(), n);
     }
 
     /// Bytes held by every stored batch and its index.
@@ -1032,7 +1192,7 @@ mod tests {
     /// `resident_bytes` tracks the batches and indexes actually held, through appends and seals.
     #[test]
     fn test_resident_bytes_is_the_sum_of_stored_batches() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         assert_eq!(ledger.resident_bytes(), 0);
         for i in 0..SEGMENT_THRESHOLD + 5 {
             ledger.append(make_batch([0.0; 3], i as u64)).unwrap();
@@ -1047,13 +1207,13 @@ mod tests {
     /// Segment epoch ranges come from the rows, including a sealed segment's.
     #[test]
     fn test_segment_epoch_range() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         for i in 0..=SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([0.0; 3], 1000 + i as u64))
                 .unwrap();
         }
-        let sealed = &ledger.table.segments[0];
+        let sealed = &ledger.tables[0].segments[0];
         assert_eq!(sealed.min_epoch, Duration::from_parts(0, 1000));
         assert_eq!(
             sealed.max_epoch,
@@ -1069,7 +1229,7 @@ mod tests {
     /// full scan would.
     #[test]
     fn test_time_range_query_prunes_segments_but_returns_the_same_rows() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         // Two sealed segments, ns [0, n) and [n, 2n), and a tail at ns [2n, 2n + 3).
         for i in 0..2 * n + 3 {
@@ -1078,19 +1238,19 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            (ledger.table.segments.len(), ledger.table.tail.len()),
+            (ledger.tables[0].segments.len(), ledger.tables[0].tail.len()),
             (2, 3)
         );
 
         let at = |ns: usize| j2000() + Duration::from_parts(0, ns as u64);
         let filter = SpatiotemporalFilter::new().with_time_range(at(n + 5), at(n + 9));
         assert_eq!(
-            ledger.table.batches_for(&filter).count(),
+            ledger.tables[0].batches_for(&filter).count(),
             1,
             "only the second segment overlaps"
         );
 
-        let pruned = ledger.query(&filter).unwrap();
+        let pruned = only(ledger.query(&filter, None).unwrap());
         let mut scanned = 0;
         for batch in ledger.all_batches() {
             scanned += filter_batch(batch, &filter).unwrap().num_rows();
@@ -1098,15 +1258,16 @@ mod tests {
         assert_eq!(pruned.num_rows(), 5);
         assert_eq!(pruned.num_rows(), scanned);
         let streamed: usize = ledger
-            .stream_query(&filter)
-            .map(|b| b.unwrap().num_rows())
+            .stream_query(&filter, None)
+            .unwrap()
+            .map(|(_, b)| b.unwrap().num_rows())
             .sum();
         assert_eq!(streamed, 5);
     }
 
     #[test]
     fn test_seal_preserves_row_count() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         let n = SEGMENT_THRESHOLD + 1;
         for i in 0..n {
             ledger
@@ -1114,8 +1275,9 @@ mod tests {
                 .unwrap();
         }
         let total: usize = ledger
-            .stream_query(&SpatiotemporalFilter::new())
-            .filter_map(Result::ok)
+            .stream_query(&SpatiotemporalFilter::new(), None)
+            .unwrap()
+            .filter_map(|(_, b)| b.ok())
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(total, n);
@@ -1123,7 +1285,7 @@ mod tests {
 
     #[test]
     fn test_no_seal_below_threshold() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         for i in 0..SEGMENT_THRESHOLD {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
@@ -1136,7 +1298,7 @@ mod tests {
     /// server hands over Flight, and the path form additionally writes the sibling names file.
     #[test]
     fn test_save_and_load_ipc_round_trips_through_both_transports() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
         ledger.append(make_batch([4.0, 5.0, 6.0], 1000)).unwrap();
 
@@ -1161,7 +1323,7 @@ mod tests {
     /// same batches, in the same order.
     #[test]
     fn test_multi_batch_ipc_round_trip_keeps_batches_and_order() {
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         for i in 0..2 * (SEGMENT_THRESHOLD + 1) + 3 {
             ledger
                 .append(make_batch([i as f64, 0.0, 0.0], i as u64))
@@ -1199,12 +1361,12 @@ mod tests {
                 ))
                 .unwrap();
         }
-        assert_eq!(ledger.table.segments.len(), 1, "a seal has happened");
+        assert_eq!(ledger.tables[0].segments.len(), 1, "a seal has happened");
 
         let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
 
         let sorted = |l: &Ledger| {
-            let state = l.current_state(None, Some(j2000())).unwrap();
+            let state = only(l.current_state(None, Some(j2000()), None).unwrap());
             let ids = state.column_by_name("id").unwrap();
             let order = arrow::compute::sort_to_indices(ids, None, None).unwrap();
             arrow::compute::take_record_batch(&state, &order).unwrap()
@@ -1349,7 +1511,7 @@ mod tests {
         let mut source = make_entity_ledger();
         source.append(timeline(1000)).unwrap();
         let mut ledger = Ledger::load_ipc_from_bytes(&source.save_ipc_to_bytes().unwrap()).unwrap();
-        assert_eq!(ledger.table.segments.len(), 1);
+        assert_eq!(ledger.tables[0].segments.len(), 1);
 
         let limit = ledger.resident_bytes() / 2;
         ledger.set_memory_limit(Some(limit)).unwrap();
@@ -1357,8 +1519,7 @@ mod tests {
         assert!(ledger.resident_bytes() <= limit);
         let target = limit / SEGMENTS_PER_LIMIT;
         assert!(
-            ledger
-                .table
+            ledger.tables[0]
                 .segments
                 .iter()
                 .all(|s| within_target(s.bytes, target))
@@ -1426,7 +1587,7 @@ mod tests {
             "nothing was evicted"
         );
         assert!(ledger.window_start().unwrap() > Duration::from_parts(0, 0));
-        let state = ledger.current_state(None, Some(j2000())).unwrap();
+        let state = only(ledger.current_state(None, Some(j2000()), None).unwrap());
         assert_eq!(state.num_rows(), 2);
         let ParentPose { iso_km: iso, .. } = ledger.resolve_frame_at(a, at_ns(steps)).unwrap();
         assert_eq!(iso.translation.x, (steps - 1) as f64);
@@ -1456,14 +1617,13 @@ mod tests {
             ledger.window_start().unwrap() > Duration::from_parts(0, 0),
             "the t0 segment must have been evicted"
         );
-        let pinned = ledger
-            .table
+        let pinned = ledger.tables[0]
             .pinned
             .as_ref()
             .expect("the beacon row is pinned");
         assert_eq!(pinned.batch.num_rows(), 1);
 
-        let state = ledger.current_state(None, Some(j2000())).unwrap();
+        let state = only(ledger.current_state(None, Some(j2000()), None).unwrap());
         assert_eq!(state.num_rows(), 2, "beacon and rover");
         let ResolvedFrame {
             root, iso_km: iso, ..
@@ -1552,20 +1712,17 @@ mod tests {
                 .append(entity_rows(&[(a, earth, t as f64)], t))
                 .unwrap();
         }
-        assert!(ledger.table.segments.is_empty());
+        assert!(ledger.tables[0].segments.is_empty());
         assert!(ledger.resident_bytes() > 1);
         // Each of the three seals pinned `a`'s latest row; the two superseded ones are gone.
-        let pinned = ledger.table.pinned.as_ref().unwrap();
+        let pinned = ledger.tables[0].pinned.as_ref().unwrap();
         assert_eq!(pinned.batch.num_rows(), 1);
         assert_eq!(
             pinned.max_epoch,
             Duration::from_parts(0, 3 * (SEGMENT_THRESHOLD as u64 + 1) - 1)
         );
         assert_eq!(
-            ledger
-                .current_state(None, Some(j2000()))
-                .unwrap()
-                .num_rows(),
+            only(ledger.current_state(None, Some(j2000()), None).unwrap()).num_rows(),
             1
         );
     }
@@ -1576,29 +1733,29 @@ mod tests {
 
     #[test]
     fn test_save_and_load_schema_ipc_round_trip() {
-        let ledger = make_minimal_ledger();
+        let ledger = make_pose_ledger();
         let path = std::env::temp_dir().join("soloc_schema_test.arrows");
         ledger.save_schema_ipc(&path).unwrap();
         let loaded = Ledger::load_schema_ipc(&path).unwrap();
         assert!(loaded.is_empty(), "schema-loaded ledger must be empty");
-        assert_eq!(loaded.schema(), ledger.schema());
+        assert_eq!(loaded.schema("entities"), ledger.schema("poses"));
         std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn test_schema_to_and_from_ipc_bytes_round_trip() {
-        let ledger = make_minimal_ledger();
+        let ledger = make_pose_ledger();
         let bytes = ledger.schema_to_ipc_bytes().unwrap();
         let loaded = Ledger::from_schema_ipc_bytes(&bytes).unwrap();
         assert!(loaded.is_empty());
-        assert_eq!(loaded.schema(), ledger.schema());
+        assert_eq!(loaded.schema("entities"), ledger.schema("poses"));
     }
 
     #[test]
     fn test_load_schema_ipc_ignores_data_batches() {
         // Save a ledger that has data, then reload it as schema-only.
         // The resulting ledger should be empty regardless of what was in the file.
-        let mut ledger = make_minimal_ledger();
+        let mut ledger = make_pose_ledger();
         ledger.append(make_batch([1.0, 2.0, 3.0], 0)).unwrap();
         let path = std::env::temp_dir().join("soloc_schema_data_test.arrows");
         ledger.save_ipc(&path).unwrap();
@@ -1607,14 +1764,14 @@ mod tests {
             schema_only.is_empty(),
             "load_schema_ipc must ignore data batches"
         );
-        assert_eq!(schema_only.schema(), ledger.schema());
+        assert_eq!(schema_only.schema("entities"), ledger.schema("poses"));
         remove_saved_ledger(&path);
     }
 
     #[test]
     fn test_save_schema_ipc_accepts_empty_ledger() {
         // Unlike save_ipc, save_schema_ipc must not error on an empty ledger.
-        let ledger = make_minimal_ledger();
+        let ledger = make_pose_ledger();
         assert!(ledger.is_empty());
         let path = std::env::temp_dir().join("soloc_schema_empty_test.arrows");
         ledger.save_schema_ipc(&path).unwrap();
@@ -1623,7 +1780,7 @@ mod tests {
 
     #[test]
     fn test_save_ipc_still_rejects_empty_ledger() {
-        let ledger = make_minimal_ledger();
+        let ledger = make_pose_ledger();
         assert!(
             ledger.save_ipc_to_bytes().is_err(),
             "save_ipc_to_bytes must error on empty ledger"
@@ -1644,7 +1801,7 @@ mod tests {
             DataType::Utf8,
             false,
         )]));
-        let err = Ledger::new(&schema).unwrap_err();
+        let err = add_table_err(&schema);
         assert!(err.contains("spacetimestamp"), "got: {err}");
     }
 
@@ -1656,14 +1813,14 @@ mod tests {
             DataType::Utf8,
             false,
         )]));
-        let err = Ledger::new(&schema).unwrap_err();
+        let err = add_table_err(&schema);
         assert!(err.contains("Struct"), "got: {err}");
     }
 
     #[test]
     fn test_new_rejects_missing_id_column() {
-        let schema = Arc::new(Schema::new(vec![minimal_schema().field(1).clone()]));
-        let err = Ledger::new(&schema).unwrap_err();
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
+        let err = add_table_err(&schema);
         assert!(err.contains("'id'"), "got: {err}");
     }
 
@@ -1685,7 +1842,7 @@ mod tests {
             broken_sts,
             false,
         )]));
-        let err = Ledger::new(&schema).unwrap_err();
+        let err = add_table_err(&schema);
         assert!(
             err.contains("duration_ns"),
             "error should name the bad field: {err}"
@@ -1713,7 +1870,7 @@ mod tests {
             broken_sts,
             false,
         )]));
-        let err = Ledger::new(&schema).unwrap_err();
+        let err = add_table_err(&schema);
         assert!(
             err.contains("position"),
             "error should name the missing field: {err}"
@@ -1814,7 +1971,10 @@ mod tests {
             )))
             .unwrap();
 
-        assert_eq!(ledger.current_state(None, None).unwrap().num_rows(), 2);
+        assert_eq!(
+            only(ledger.current_state(None, None, None).unwrap()).num_rows(),
+            2
+        );
         ledger.save_ipc_to_bytes().unwrap();
     }
 
@@ -1823,8 +1983,267 @@ mod tests {
     fn test_append_rejects_a_batch_of_another_schema() {
         let mut ledger = make_entity_ledger();
         let err = ledger.append(make_batch([0.0, 0.0, 0.0], 0)).unwrap_err();
-        assert!(err.contains("does not match the ledger schema"), "{err}");
+        assert!(
+            err.contains("matches no table") && err.contains("entities"),
+            "{err}"
+        );
         assert!(ledger.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // multiple tables
+    // -----------------------------------------------------------------------
+
+    /// A temperature batch for `sensor`, `x_km` along `parent`'s x axis: one row per
+    /// `(ns, temperature_k)`.
+    fn temperature_rows(
+        sensor: PrescribedId,
+        parent: PrescribedId,
+        x_km: f64,
+        readings: &[(u64, f64)],
+    ) -> RecordBatch {
+        let mut sts = SpaceTimestampBuilder::new(readings.len());
+        for &(ns, _) in readings {
+            sts.append_spacetimestamp(
+                parent,
+                LengthUnit::km,
+                TimeScaleCode::TAI,
+                test_source(),
+                EstimateType::MEASURED,
+                [x_km, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                0,
+                ns,
+                None,
+                None,
+            );
+        }
+        let ids = FixedSizeBinaryArray::try_from_iter(readings.iter().map(|_| sensor.as_bytes()))
+            .unwrap();
+        let temps = arrow::array::Float64Array::from_iter_values(readings.iter().map(|r| r.1));
+        RecordBatch::try_new(
+            temperature_schema(),
+            vec![
+                Arc::new(ids),
+                Arc::new(sts.finish_as_struct()),
+                Arc::new(temps),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Tables `entities` (facility on Earth, robot 10 km along it) and `temperatures` (a
+    /// sensor 2 km along the robot, reading 290 K at 0 ns and 291 K at 100 ns).
+    fn make_two_table_ledger() -> Ledger {
+        let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        ledger
+            .append(entity_rows(
+                &[
+                    (demo("facility"), earth, 0.0),
+                    (demo("robot"), demo("facility"), 10.0),
+                ],
+                0,
+            ))
+            .unwrap();
+        ledger
+            .append(temperature_rows(
+                demo("thermo"),
+                demo("robot"),
+                2.0,
+                &[(0, 290.0), (100, 291.0)],
+            ))
+            .unwrap();
+        ledger
+    }
+
+    /// `(table, rows)` for each entry of a per-table result.
+    fn row_counts(found: &[(String, RecordBatch)]) -> Vec<(&str, usize)> {
+        found
+            .iter()
+            .map(|(name, batch)| (name.as_str(), batch.num_rows()))
+            .collect()
+    }
+
+    /// Batches route by shape; queries and `current_state` answer per table, in table order.
+    #[test]
+    fn test_tables_route_and_answer_per_table() {
+        let ledger = make_two_table_ledger();
+        let all = SpatiotemporalFilter::new();
+        assert_eq!(
+            ledger.table_names().collect::<Vec<_>>(),
+            ["entities", "temperatures"]
+        );
+        assert_eq!(ledger.schema("temperatures"), Some(&temperature_schema()));
+        assert_eq!(ledger.schema("nope"), None);
+
+        let found = ledger.query(&all, None).unwrap();
+        assert_eq!(row_counts(&found), [("entities", 2), ("temperatures", 2)]);
+        let found = ledger.query(&all, Some(&["temperatures"])).unwrap();
+        assert_eq!(row_counts(&found), [("temperatures", 2)]);
+
+        let streamed: Vec<&str> = ledger
+            .stream_query(&all, None)
+            .unwrap()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(streamed, ["entities", "temperatures"]);
+
+        let state = ledger.current_state(None, None, None).unwrap();
+        assert_eq!(row_counts(&state), [("entities", 2), ("temperatures", 1)]);
+        let temps = state[1].1.column_by_name("temperature_k").unwrap();
+        let temps = temps
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .unwrap();
+        assert_eq!(temps.value(0), 291.0, "the latest reading");
+
+        // Asking for the sensor alone reads only the table that owns it.
+        let state = ledger
+            .current_state(Some(&[demo("thermo")]), None, None)
+            .unwrap();
+        assert_eq!(row_counts(&state), [("temperatures", 1)]);
+    }
+
+    /// A sensor in one table resolves through entities in another: one topology.
+    #[test]
+    fn test_a_frame_chain_crosses_tables() {
+        let ledger = make_two_table_ledger();
+        let reading = temperature_rows(demo("thermo"), demo("robot"), 2.0, &[(100, 291.0)]);
+        let result = transform_to(&ledger, &reading, demo("facility")).unwrap();
+        assert_eq!(output_x(&result, 0), 12.0);
+        let pose = ledger.resolve_frame_at(demo("thermo"), at_ns(50)).unwrap();
+        assert_eq!(pose.parent, demo("robot"));
+    }
+
+    /// An entity lives in one table: rows for it in another schema reject the whole batch.
+    #[test]
+    fn test_an_entity_lives_in_one_table() {
+        let mut ledger = make_two_table_ledger();
+        let (batches, rows) = (ledger.len(), row_count(&ledger));
+        let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+        let err = ledger
+            .append(entity_rows(
+                &[(demo("rover"), earth, 1.0), (demo("thermo"), earth, 1.0)],
+                200,
+            ))
+            .unwrap_err();
+        assert!(
+            err.contains("'temperatures'") && err.contains("'entities'"),
+            "{err}"
+        );
+        assert_eq!((ledger.len(), row_count(&ledger)), (batches, rows));
+        assert!(
+            !ledger.contains_entity(demo("rover")),
+            "nothing was ingested"
+        );
+    }
+
+    /// An ownership error names the first few conflicting entities and counts the rest.
+    #[test]
+    fn test_ownership_error_names_five_and_counts_the_rest() {
+        let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        let sensors: Vec<PrescribedId> = (0..7).map(|i| demo(&format!("thermo_{i}"))).collect();
+        for &sensor in &sensors {
+            ledger
+                .append(temperature_rows(sensor, earth, 0.0, &[(0, 290.0)]))
+                .unwrap();
+        }
+        let rows: Vec<_> = sensors.iter().map(|&s| (s, earth, 1.0)).collect();
+        let err = ledger.append(entity_rows(&rows, 100)).unwrap_err();
+        assert!(err.contains("7 in this batch"), "{err}");
+        assert_eq!(err.matches("(table 'temperatures')").count(), 5, "{err}");
+        assert!(err.ends_with("and 2 more"), "{err}");
+    }
+
+    /// An unknown table name is an error naming it, never an empty answer.
+    #[test]
+    fn test_an_unknown_table_name_is_an_error() {
+        let ledger = make_two_table_ledger();
+        let all = SpatiotemporalFilter::new();
+        let err = ledger.query(&all, Some(&["nope"])).unwrap_err();
+        assert!(
+            err.contains("'nope'") && err.contains("temperatures"),
+            "{err}"
+        );
+        assert!(ledger.stream_query(&all, Some(&["nope"])).is_err());
+        assert!(ledger.current_state(None, None, Some(&["nope"])).is_err());
+    }
+
+    /// Names are checked; an identical re-add is a no-op; a clash by name or shape errors.
+    #[test]
+    fn test_add_table_rules() {
+        let mut ledger = make_two_table_ledger();
+        for bad in ["", "Temperatures", "a-b", "a b"] {
+            let err = ledger.add_table(bad, &pose_schema()).unwrap_err();
+            assert!(err.contains("lowercase"), "{bad:?}: {err}");
+        }
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        assert_eq!(ledger.table_names().count(), 2, "re-adding is a no-op");
+
+        let err = ledger
+            .add_table("temperatures", &pose_schema())
+            .unwrap_err();
+        assert!(err.contains("another schema"), "{err}");
+        let err = ledger
+            .add_table("probes", &temperature_schema())
+            .unwrap_err();
+        assert!(err.contains("'temperatures'"), "{err}");
+    }
+
+    /// Eviction takes the oldest sealed segment of any table, and pins its latest rows there.
+    #[test]
+    fn test_eviction_takes_the_oldest_segment_across_tables() {
+        let earth = PrescribedId::astronomical_from_name("IAU_EARTH").unwrap();
+        let mut ledger = make_entity_ledger();
+        ledger
+            .add_table("temperatures", &temperature_schema())
+            .unwrap();
+        // Temperatures seal first with older rows, entities later with newer ones.
+        for t in 0..=SEGMENT_THRESHOLD as u64 {
+            ledger
+                .append(temperature_rows(demo("thermo"), earth, 0.0, &[(t, 290.0)]))
+                .unwrap();
+        }
+        for t in 1000..=1000 + SEGMENT_THRESHOLD as u64 {
+            ledger
+                .append(entity_rows(&[(demo("bot"), earth, 1.0)], t))
+                .unwrap();
+        }
+        let sealed =
+            |l: &Ledger| -> Vec<usize> { l.tables.iter().map(|t| t.segments.len()).collect() };
+        assert_eq!(sealed(&ledger), [1, 1]);
+
+        assert!(ledger.evict_oldest_segment().unwrap());
+        assert_eq!(sealed(&ledger), [1, 0], "the temperatures segment is older");
+        assert_eq!(
+            ledger.tables[1].pinned.as_ref().unwrap().batch.num_rows(),
+            1
+        );
+        assert!(ledger.evict_oldest_segment().unwrap());
+        assert_eq!(sealed(&ledger), [0, 0]);
+        assert!(!ledger.evict_oldest_segment().unwrap());
+    }
+
+    /// Single-file persistence holds one table, loaded back as `entities`.
+    #[test]
+    fn test_single_file_persistence_holds_one_table() {
+        let err = make_two_table_ledger().save_ipc_to_bytes().unwrap_err();
+        assert!(err.contains("exactly one table"), "{err}");
+
+        let mut ledger = make_pose_ledger();
+        ledger.append(make_batch([0.0; 3], 0)).unwrap();
+        let loaded = Ledger::load_ipc_from_bytes(&ledger.save_ipc_to_bytes().unwrap()).unwrap();
+        assert_eq!(loaded.table_names().collect::<Vec<_>>(), ["entities"]);
     }
 
     /// Nested field names count, which `DataType::equals_datatype` alone would ignore.
@@ -2100,7 +2519,7 @@ mod tests {
 
     /// A subset ships only the subset's ids
     #[test]
-    fn test_snapshot_subset_carries_only_the_requested_ids() {
+    fn test_current_state_subset_carries_only_the_requested_ids() {
         let mut ledger = make_entity_ledger();
         let mut b = crate::schemas::entity::EntityBuilder::new(3);
         for name in ["alpha", "bravo", "charlie"] {
@@ -2125,7 +2544,11 @@ mod tests {
         }
         ledger.append(b.flush()).unwrap();
 
-        let subset = ledger.latest_snapshot(Some(&[demo("alpha")])).unwrap();
+        let subset = only(
+            ledger
+                .current_state(Some(&[demo("alpha")]), None, None)
+                .unwrap(),
+        );
         assert_eq!(subset.num_rows(), 1);
 
         let ids = id_column_of(subset.column_by_name("id").unwrap(), "id").unwrap();
@@ -3147,7 +3570,7 @@ mod tests {
                 .append(entity_rows(&[(a, earth, t as f64)], t))
                 .unwrap();
         }
-        assert!(!sealed.table.segments.is_empty());
+        assert!(!sealed.tables[0].segments.is_empty());
         sealed.clear_pose_cache();
         for ns in [0, 7, SEGMENT_THRESHOLD as u64 + 3, steps - 2] {
             assert_eq!(x_at(&sealed, a, ns), Some(ns as f64), "sealed, at {ns}");
@@ -3273,7 +3696,7 @@ mod tests {
             ))
             .unwrap();
 
-        let result = ledger.current_state(None, None).unwrap();
+        let result = only(ledger.current_state(None, None, None).unwrap());
         assert_eq!(result.num_rows(), 1);
 
         let sts = result
@@ -3311,7 +3734,7 @@ mod tests {
             ))
             .unwrap();
 
-        let result = ledger.current_state(None, None).unwrap();
+        let result = only(ledger.current_state(None, None, None).unwrap());
         assert_eq!(result.num_rows(), 1);
 
         let sts = result
@@ -3351,7 +3774,7 @@ mod tests {
             .unwrap();
 
         let cutoff = j2000() + Duration::from_parts(0, 500);
-        let result = ledger.current_state(None, Some(cutoff)).unwrap();
+        let result = only(ledger.current_state(None, Some(cutoff), None).unwrap());
         assert_eq!(result.num_rows(), 1);
 
         let sts = result
@@ -3423,7 +3846,7 @@ mod tests {
             ))
             .unwrap();
 
-        let result = ledger.current_state(None, None).unwrap();
+        let result = only(ledger.current_state(None, None, None).unwrap());
         assert_eq!(result.num_rows(), 3, "expected one row per entity");
 
         let eid_col = id_column_of(result.column_by_name("id").unwrap(), "id")

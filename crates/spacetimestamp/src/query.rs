@@ -177,9 +177,9 @@ pub fn apply_boolean_mask(
 mod tests {
     use super::*;
     use crate::ephemeris::j2000_tai;
-    use crate::schema::{SpaceTimestampBuilder, sts_schema};
+    use crate::schema::{SpaceTimestampBuilder, sts_field};
     use crate::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::Schema;
     use hifitime::Duration;
     use std::sync::Arc;
 
@@ -197,12 +197,7 @@ mod tests {
 
     fn make_sts_batch(builder: &mut SpaceTimestampBuilder) -> RecordBatch {
         let struct_array = builder.finish_as_struct();
-        let sts_ref = sts_schema();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "spacetimestamp",
-            DataType::Struct(sts_ref.fields().clone()),
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
         RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).unwrap()
     }
 

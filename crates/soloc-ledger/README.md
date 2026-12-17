@@ -2,12 +2,17 @@
 
 # soloc-ledger
 
-**The append-only store at the heart of [soloc](../../).** A `Ledger` holds a stream of Arrow
-`RecordBatch`es built on any schema that embeds a `spacetimestamp` struct column (see
-[`spacetimestamp`](../spacetimestamp/)), and turns them into answers about *where everything is*.
+**The append-only store at the heart of [soloc](../../).** A `Ledger` holds streams of Arrow
+`RecordBatch`es in named tables, one per schema, each schema with an `id` column and a
+`spacetimestamp` struct column (see [`spacetimestamp`](../spacetimestamp/)), and turns them into
+answers about *where everything is*.
 
 ## Core concepts
 
+- **Tables.** `add_table(name, &schema)` adds one table per schema shape; `append` routes a batch
+  to the table of its shape. An entity lives in one table, so a batch naming an entity already in
+  another table is rejected whole. Time, topology and queries are ledger-wide: a sensor in one
+  table can be parented to a vehicle in another.
 - **Store raw.** Rows are appended in their original frame and native units and never
   rewritten. Reprojection to an astronomical frame is a query-time view, never re-stored.
 - **Normalized on ingest.** `append` validates each batch, normalizes its timestamps to **TAI** timeframe
@@ -28,9 +33,9 @@
 - **Persistence.** `save_ipc` / `load_ipc` round-trip the ledger through Arrow IPC (local paths or,
   from the server, object-store URLs), one IPC batch per segment, rebuilding all derived state on
   load. A schema-only IPC form lets you bake an empty schema into an image so a fresh server starts
-  with the right shape.
+  with the right shape. For now a saved file holds exactly one table, loaded back as `entities`.
 
-Querying/Reading:
+Querying/Reading (each takes `tables`, `None` for all, and answers per table):
 - `query` / `stream_query` for spatiotemporal filters
 - `current_state` for the single best row per entity (most recent wins; ties broken `MEASURED > ESTIMATED > SIMULATED`)
 - Topology and names federate through `export_topology`/`merge_topology` and `export_names`/`merge_names_from_ipc_bytes`.
@@ -39,20 +44,25 @@ Querying/Reading:
 
 ```rust
 use soloc_ledger::ledger::Ledger;
-use soloc_ledger::schemas::entity::EntitySchema;
+use soloc_ledger::schemas::{entity::entity_schema, temperature::temperature_schema};
 use spacetimestamp::query::SpatiotemporalFilter;
 
-// Build a ledger for the first-party entity schema (or Ledger::new(&schema)).
-let mut ledger = Ledger::for_schema::<EntitySchema>()?;
+// One table per schema.
+let mut ledger = Ledger::new();
+ledger.add_table("entities", &entity_schema())?;
+ledger.add_table("temperatures", &temperature_schema())?;
 
-// Append measurements — validated, TAI-normalized, and topology-ingested in one call.
+// Append measurements — routed by schema, validated, TAI-normalized, and topology-ingested.
 ledger.append(batch)?;
 
-// "Where is everything right now?" — the best row per entity.
-let now = ledger.current_state(None, None)?;
+// "Where is everything right now?" — the best row per entity, one batch per table.
+let now = ledger.current_state(None, None, None)?;
 
-// Spatiotemporal query: everything seen in a time window.
-let hits = ledger.query(&SpatiotemporalFilter::new().with_time_range(t0, t1))?;
+// Spatiotemporal query: everything seen in a time window, in the temperatures table.
+let hits = ledger.query(
+    &SpatiotemporalFilter::new().with_time_range(t0, t1),
+    Some(&["temperatures"]),
+)?;
 ```
 
 Planetary and lunar poses come from the ephemeris for free — appending a celestial snapshot needs

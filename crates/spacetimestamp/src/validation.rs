@@ -130,7 +130,7 @@ pub fn validate_spacetimestamp_batch(batch: &RecordBatch) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::identity::PrescribedId;
-    use crate::schema::{SpaceTimestampBuilder, sts_schema};
+    use crate::schema::{SpaceTimestampBuilder, sts_field};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
@@ -168,11 +168,7 @@ mod tests {
 
     fn make_nested_batch(frame: PrescribedId, timescale: TimeScaleCode) -> RecordBatch {
         let struct_array = one_row(frame, timescale).finish_as_struct();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            STS_COLUMN,
-            DataType::Struct(sts_schema().fields().clone()),
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
         RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).unwrap()
     }
 

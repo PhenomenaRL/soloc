@@ -25,6 +25,8 @@ pub(crate) const SEGMENT_THRESHOLD: usize = 50;
 /// One schema's stored rows, as pinned, sealed and tail segments.
 #[derive(Debug)]
 pub(crate) struct Table {
+    /// The table's name, unique in its ledger.
+    pub(crate) name: String,
     /// The Arrow schema this table was created with. Stored so it is always
     /// available even when the table is empty (no batches yet).
     pub(crate) schema: SchemaRef,
@@ -177,9 +179,10 @@ pub(crate) fn split_oversized(
 }
 
 impl Table {
-    /// An empty table for `schema`, which the caller has validated.
-    pub(crate) fn new(schema: SchemaRef) -> Self {
+    /// An empty table `name` for `schema`, both of which the caller has validated.
+    pub(crate) fn new(name: &str, schema: SchemaRef) -> Self {
         Self {
+            name: name.to_string(),
             schema,
             pinned: None,
             segments: Vec::new(),
@@ -239,6 +242,11 @@ impl Table {
                 }
             }
         }
+    }
+
+    /// The oldest `max_epoch` among the sealed segments, the next one eviction would take.
+    pub(crate) fn oldest_sealed_epoch(&self) -> Option<Duration> {
+        self.segments.iter().map(|s| s.max_epoch).min()
     }
 
     /// Evicts the sealed segment with the oldest `max_epoch`, first moving its rows that are

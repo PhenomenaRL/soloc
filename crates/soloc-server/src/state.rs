@@ -151,11 +151,18 @@ pub fn describe(ledger: &Ledger) -> String {
     )
 }
 
+/// An empty ledger with the server's one table, `entities`, for `schema`.
+fn ledger_with_table(schema: &arrow::datatypes::SchemaRef) -> Result<Ledger, String> {
+    let mut ledger = Ledger::new();
+    ledger.add_table("entities", schema)?;
+    Ok(ledger)
+}
+
 /// Creates an empty ledger using `schema_path` (if provided) or the default entity schema.
 fn new_empty_ledger(schema_path: &Option<PathBuf>) -> Ledger {
     if let Some(ref path) = schema_path {
         match spacetimestamp::ipc::read_file_schema(path) {
-            Ok(schema) => match Ledger::new(&schema) {
+            Ok(schema) => match ledger_with_table(&schema) {
                 Ok(l) => {
                     eprintln!("soloc-server: empty ledger created from schema {:?}", path);
                     return l;
@@ -173,7 +180,7 @@ fn new_empty_ledger(schema_path: &Option<PathBuf>) -> Ledger {
         }
     }
 
-    Ledger::new(&entity_schema()).expect("entity_schema is always a valid ledger schema")
+    ledger_with_table(&entity_schema()).expect("entity_schema is always a valid ledger schema")
 }
 
 /// Downloads and deserialises a ledger from any object-store URL.

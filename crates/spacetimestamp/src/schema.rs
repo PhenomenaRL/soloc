@@ -128,6 +128,15 @@ pub fn sts_schema() -> SchemaRef {
     ]))
 }
 
+/// The `spacetimestamp` struct column that embeds [`sts_schema`] in a row schema.
+pub fn sts_field() -> Field {
+    Field::new(
+        "spacetimestamp",
+        DataType::Struct(sts_schema().fields().clone()),
+        false,
+    )
+}
+
 /// A resolved view of one batch's spacetimestamp columns, borrowed rather than copied.
 ///
 /// Resolving a column name to a typed array costs a field-name scan and two downcasts, so
@@ -561,11 +570,7 @@ mod sts_columns_tests {
 
     fn nested_batch() -> RecordBatch {
         let sts = builder().finish_as_struct();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            STS_COLUMN,
-            DataType::Struct(sts_schema().fields().clone()),
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
         RecordBatch::try_new(schema, vec![Arc::new(sts)]).unwrap()
     }
 

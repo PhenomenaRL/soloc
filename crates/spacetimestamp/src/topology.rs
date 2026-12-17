@@ -622,10 +622,11 @@ fn locate_columns(batch: &RecordBatch) -> Result<NarrowColumns<'_>, String> {
 mod tests {
     use super::*;
     use crate::identity::id_builder;
-    use crate::schema::{STS_COLUMN, SpaceTimestampBuilder, sts_schema};
+    use crate::schema::{SpaceTimestampBuilder, sts_field};
+    use crate::schemas::pose::pose_schema;
     use crate::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
     use arrow::array::StructArray;
-    use arrow::datatypes::{Field, Schema};
+    use arrow::datatypes::Schema;
 
     /// The authority every test entity mints under.
     const AUTH: &str = "demo";
@@ -638,18 +639,6 @@ mod tests {
     /// A source_id
     fn abs(name: &str) -> PrescribedId {
         PrescribedId::abstract_source(AUTH, name).unwrap()
-    }
-
-    /// Minimal entity-shaped schema: an id column plus a nested spacetimestamp struct.
-    fn test_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![
-            id_field("id"),
-            Field::new(
-                STS_COLUMN,
-                DataType::Struct(sts_schema().fields().clone()),
-                false,
-            ),
-        ]))
     }
 
     /// Builds a batch from `(id, frame_id, duration_ns)` triples.
@@ -675,7 +664,7 @@ mod tests {
         }
         let sts_array: StructArray = sts.finish_as_struct();
         RecordBatch::try_new(
-            test_schema(),
+            pose_schema(),
             vec![Arc::new(ids.finish()), Arc::new(sts_array)],
         )
         .unwrap()
@@ -1153,7 +1142,7 @@ mod tests {
             None,
         );
         let batch = RecordBatch::try_new(
-            test_schema(),
+            pose_schema(),
             vec![
                 Arc::new(ids.finish()),
                 Arc::new(sts.finish_as_struct()) as ArrayRef,
@@ -1168,7 +1157,7 @@ mod tests {
     #[test]
     fn test_empty_batch_is_a_noop() {
         let mut tree = TransformTree::new();
-        let empty = RecordBatch::new_empty(test_schema());
+        let empty = RecordBatch::new_empty(pose_schema());
         assert!(tree.ingest_batch(&empty).unwrap().events.is_empty());
         assert!(tree.is_empty());
     }
@@ -1180,10 +1169,7 @@ mod tests {
             PrescribedId::astronomical_from_name("ICRF").unwrap(),
             1,
         )]);
-        let renamed = Arc::new(Schema::new(vec![
-            id_field("entity_id"),
-            batch.schema().field(1).clone(),
-        ]));
+        let renamed = Arc::new(Schema::new(vec![id_field("entity_id"), sts_field()]));
         let batch = RecordBatch::try_new(renamed, batch.columns().to_vec()).unwrap();
 
         let err = TransformTree::new().ingest_batch(&batch).unwrap_err();

@@ -1,4 +1,4 @@
-//! The standard entity schema. A Reference implementation of [`SpaceTimestampSchema`].
+//! The standard entity schema.
 //!
 //! An Entity is a tracked object in the solar system: a spacecraft, planet, robot,
 //! or sensor. It embeds a `spacetimestamp` for its pose and adds optional kinematic and
@@ -6,8 +6,8 @@
 //! `state_covariance`, `dimensions`).
 //!
 //! This is the first-party schema bundled with this crate, but it is not hardcoded
-//! anywhere in the ledger or server. Users can supply a different schema by implementing
-//! [`SpaceTimestampSchema`].
+//! anywhere in the ledger or server. Any schema with an `id` column and a `spacetimestamp`
+//! struct works the same way.
 //!
 //! # Semantics: Target vs. Observer
 //!
@@ -18,27 +18,12 @@
 extern crate alloc;
 
 use crate::identity::{PrescribedId, id_builder, id_field};
-use crate::schema::{SpaceTimestampBuilder, append_optional_list, sts_schema};
+use crate::schema::{SpaceTimestampBuilder, append_optional_list, sts_field};
 use crate::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
 use alloc::sync::Arc;
 use arrow::array::{FixedSizeBinaryBuilder, FixedSizeListBuilder, Float64Builder};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-
-use super::SpaceTimestampSchema;
-
-// ---------------------------------------------------------------------------
-// Schema + trait impl
-// ---------------------------------------------------------------------------
-
-/// Unit struct that implements [`SpaceTimestampSchema`] for the standard entity schema.
-pub struct EntitySchema;
-
-impl SpaceTimestampSchema for EntitySchema {
-    fn schema() -> SchemaRef {
-        entity_schema()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Schema factory
@@ -57,17 +42,11 @@ impl SpaceTimestampSchema for EntitySchema {
 /// (ie. use x/2, y/2, z/2 in each direction from the center).
 /// Will likely need to update/enforce this.
 pub fn entity_schema() -> SchemaRef {
-    let sts = sts_schema();
-
     Arc::new(Schema::new(vec![
         // Prescribed entity identity: minted.
         id_field("id"),
         // Embed the sts_schema fields as a single Struct column
-        Field::new(
-            "spacetimestamp",
-            DataType::Struct(sts.fields().clone()),
-            false,
-        ),
+        sts_field(),
         // Linear velocity in m/s [vx, vy, vz]
         Field::new(
             "velocity",
@@ -227,6 +206,7 @@ impl EntityBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::sts_schema;
     use crate::validation::validate_spacetimestamp_batch;
     use arrow::array::{Array, FixedSizeListArray, Float64Array, StructArray};
 
@@ -267,13 +247,6 @@ mod tests {
             }
             _ => panic!("dimensions should be FixedSizeList(3, Float64)"),
         }
-    }
-
-    #[test]
-    fn test_entity_schema_impl() {
-        let schema = EntitySchema::schema();
-        assert!(schema.field_with_name("id").is_ok());
-        assert!(schema.field_with_name("spacetimestamp").is_ok());
     }
 
     #[test]

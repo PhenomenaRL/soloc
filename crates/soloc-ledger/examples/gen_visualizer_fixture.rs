@@ -48,7 +48,7 @@ use hifitime::{Epoch, TimeScale, Unit};
 use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector3};
 use soloc_ledger::ephemeris::celestial_snapshot;
 use soloc_ledger::ledger::Ledger;
-use soloc_ledger::schemas::entity::{EntityBuilder, EntitySchema};
+use soloc_ledger::schemas::entity::{EntityBuilder, entity_schema};
 use spacetimestamp::ephemeris::celestial_state;
 use spacetimestamp::identity::{ASTRO_AUTHORITY, id_at};
 use spacetimestamp::{
@@ -383,7 +383,8 @@ fn main() -> Result<(), String> {
         .map(|b| PrescribedId::astronomical(b.ephemeris, b.orientation))
         .collect::<Result<_, _>>()?;
 
-    let mut ledger = Ledger::for_schema::<EntitySchema>()?;
+    let mut ledger = Ledger::new();
+    ledger.add_table("entities", &entity_schema())?;
 
     // --- names ------------------------------------------------------------
     // Display only — nothing below reads them. Registered here so `save_ipc` writes a

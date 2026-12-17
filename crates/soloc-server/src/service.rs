@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use arrow::datatypes::SchemaRef;
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::error::FlightError;
@@ -17,6 +18,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use anise::almanac::metaload::MetaFile;
 use soloc_ledger::ephemeris::{celestial_orbits, celestial_snapshot};
+use soloc_ledger::ledger::Ledger;
 use spacetimestamp::identity::PrescribedId;
 use spacetimestamp::ipc;
 use spacetimestamp::query::SpatiotemporalFilter;
@@ -268,6 +270,20 @@ fn single_result(
     ))))
 }
 
+/// The schema of the ledger's one table: the server holds exactly one until it serves several.
+fn only_schema(ledger: &Ledger) -> Result<SchemaRef, Status> {
+    let names: Vec<&str> = ledger.table_names().collect();
+    let [name] = names.as_slice() else {
+        return Err(Status::failed_precondition(format!(
+            "the server serves exactly one table, found {names:?}"
+        )));
+    };
+    ledger
+        .schema(name)
+        .cloned()
+        .ok_or_else(|| Status::internal(format!("table '{name}' has no schema")))
+}
+
 /// Read-locks `lock`; a poisoned lock is `internal`, naming `what`.
 fn read<'a, T>(lock: &'a RwLock<T>, what: &str) -> Result<RwLockReadGuard<'a, T>, Status> {
     lock.read()
@@ -380,7 +396,7 @@ impl FlightService for SolocFlightService {
         &self,
         _: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        let schema = read(&self.state.ledger, "ledger")?.schema().clone();
+        let schema = only_schema(&*read(&self.state.ledger, "ledger")?)?;
         let ipc_options = IpcWriteOptions::default();
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &ipc_options))
             .map_err(|e| Status::internal(format!("schema encoding failed: {e}")))?;
@@ -410,8 +426,9 @@ impl FlightService for SolocFlightService {
             let ledger = read(&state.ledger, "ledger")?;
             let batches: Vec<RecordBatch> = match ticket.query_type {
                 QueryType::Filter => ledger
-                    .stream_query(&filter)
-                    .filter_map(|r| r.ok())
+                    .stream_query(&filter, None)
+                    .map_err(Status::invalid_argument)?
+                    .filter_map(|(_, r)| r.ok())
                     .filter(|b| b.num_rows() > 0)
                     .collect::<Vec<_>>(),
                 QueryType::CurrentState => {
@@ -429,18 +446,16 @@ impl FlightService for SolocFlightService {
                     if ledger.is_empty() {
                         vec![]
                     } else {
-                        let result = ledger
-                            .current_state(entity_ids, not_before)
-                            .map_err(|e| Status::internal(format!("current_state failed: {e}")))?;
-                        if result.num_rows() == 0 {
-                            vec![]
-                        } else {
-                            vec![result]
-                        }
+                        ledger
+                            .current_state(entity_ids, not_before, None)
+                            .map_err(|e| Status::internal(format!("current_state failed: {e}")))?
+                            .into_iter()
+                            .map(|(_, batch)| batch)
+                            .collect()
                     }
                 }
             };
-            (ledger.schema().clone(), batches)
+            (only_schema(&ledger)?, batches)
         };
 
         // The schema is sent up front so an empty result is still a readable, empty stream.
@@ -899,8 +914,8 @@ mod tests {
             .into_inner();
         let schema = arrow::datatypes::Schema::try_from(&result).expect("schema should decode");
         assert_eq!(
-            &schema,
-            service.state.ledger.read().unwrap().schema().as_ref()
+            Some(&Arc::new(schema)),
+            service.state.ledger.read().unwrap().schema("entities")
         );
     }
 
@@ -929,7 +944,7 @@ mod tests {
             }
             assert_eq!(
                 decoded.schema(),
-                Some(service.state.ledger.read().unwrap().schema()),
+                service.state.ledger.read().unwrap().schema("entities"),
                 "{ticket}"
             );
         }
@@ -1022,9 +1037,9 @@ mod tests {
     #[tokio::test]
     async fn test_load_ledger_keeps_the_memory_limit() {
         let earth = PrescribedId::astronomical_from_name("Earth").unwrap();
-        let mut full =
-            soloc_ledger::ledger::Ledger::new(&soloc_ledger::schemas::entity::entity_schema())
-                .unwrap();
+        let mut full = Ledger::new();
+        full.add_table("entities", &soloc_ledger::schemas::entity::entity_schema())
+            .unwrap();
         for t in 0..200 {
             full.append(entity_rows(demo("bot"), earth, 1.0, t..t + 1))
                 .unwrap();
