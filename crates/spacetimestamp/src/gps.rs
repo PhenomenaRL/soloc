@@ -61,13 +61,8 @@ pub fn wgs84_to_ecef_m(
     Ok([x, y, z])
 }
 
-/// Converts WGS84 latitude and longitude (degrees) and ellipsoidal height (metres)
-/// into `[x, y, z]` metres in a named Earth-centred frame at the observation epoch.
-///
-/// For ordinary GPS tracking, this treats WGS84 ECEF coordinates as ITRF93.
-/// This approximation omits realization- and epoch-dependent datum corrections.
-/// An ITRF93 result needs no kernels. For GCRF (EME2000), load an Earth BPC
-/// covering the epoch. For IAU_EARTH (Earth), also load planetary constants.
+/// Converts WGS84 latitude and longitude, and ellipsoidal height into
+/// 3D coordinates in an earth centered frame
 pub fn wgs84_to_frame_m(
     latitude_deg: f64,
     longitude_deg: f64,
