@@ -149,6 +149,11 @@ epoch for ITRF93 rotations and planetary constants (`pck11.pca`) for conversions
 involving `IAU_EARTH`. ANISE resolves orientation data at each row's epoch and
 returns an error if rotation fails.
 
+`gps::wgs84_to_frame_m` converts a GPS position (latitude, longitude, ellipsoidal
+height) to metres in a requested Earth-centred frame at the observation time.
+It treats WGS84 ECEF as ITRF93 for ordinary tracking. Survey-grade use requires
+a datum transformation specific to the WGS84 realization and epoch.
+
 ## Topology
 
 Topology can be thought of as a forest of transformation trees, where the root is an astronomical

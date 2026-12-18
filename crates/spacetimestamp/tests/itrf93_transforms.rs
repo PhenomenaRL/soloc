@@ -8,8 +8,8 @@
 //!   cargo test -p spacetimestamp --test itrf93_transforms -- --ignored
 //! ```
 //!
-//! Direct ANISE rotations check Soloc's frame resolution, units and per-row composition;
-//! they are not an independent validation of the underlying Earth orientation model.
+//! The equator tests use fixed CSPICE reference positions. Other rotation tests compare
+//! against ANISE directly to check Soloc's frame resolution, units and per-row composition.
 
 use anise::constants::frames::{EARTH_ITRF93, EARTH_J2000, IAU_EARTH_FRAME};
 use anise::constants::orientations::ITRF93;
@@ -19,6 +19,7 @@ use hifitime::Duration;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 
 use spacetimestamp::ephemeris::{epoch_from_parts, epoch_to_parts};
+use spacetimestamp::gps::wgs84_to_frame_m;
 use spacetimestamp::identity::PrescribedId;
 use spacetimestamp::schema::StsColumns;
 use spacetimestamp::schemas::entity::EntityBuilder;
@@ -239,6 +240,64 @@ fn itrf93_transforms_use_each_rows_epoch_and_units_and_preserve_metadata() {
     }
 }
 
+#[test]
+fn gps_equator_in_itrf93() {
+    let at = Epoch::from_gregorian_utc_at_noon(2025, 1, 1);
+    let actual = wgs84_to_frame_m(0.0, 0.0, 0.0, at, "ITRF93", &Almanac::default()).unwrap();
+    assert_eq!(actual, [6_378_137.0, 0.0, 0.0]);
+}
+
+#[test]
+#[ignore = "requires a local Earth .bpc file in SOLOC_KERNEL_PATHS"]
+fn gps_equator_in_gcrf() {
+    let at = Epoch::from_gregorian_utc_at_noon(2025, 1, 1);
+    let mut almanac = local_almanac();
+    almanac.planetary_data.clear();
+    let actual = wgs84_to_frame_m(0.0, 0.0, 0.0, at, "GCRF", &almanac).unwrap();
+    let expected = Vector3::new(1_224_894.349, -6_259_413.537, -2_756.118);
+    let error_m = (Vector3::from(actual) - expected).norm();
+    assert!(error_m < 0.02, "GCRF differs from CSPICE by {error_m} m");
+}
+
+#[test]
+#[ignore = "requires local .pca and Earth .bpc files in SOLOC_KERNEL_PATHS"]
+fn gps_equator_in_iau_earth() {
+    let at = Epoch::from_gregorian_utc_at_noon(2025, 1, 1);
+    let actual = wgs84_to_frame_m(0.0, 0.0, 0.0, at, "IAU_EARTH", &local_almanac()).unwrap();
+    let expected = Vector3::new(6_378_130.362, 9_198.490, 263.623);
+    let error_m = (Vector3::from(actual) - expected).norm();
+    assert!(
+        error_m < 0.02,
+        "IAU_EARTH differs from CSPICE by {error_m} m"
+    );
+}
+
+#[test]
+#[ignore = "requires local .pca and Earth .bpc files in SOLOC_KERNEL_PATHS"]
+fn gps_rotates_into_the_requested_frame_at_each_epoch() {
+    let almanac = local_almanac();
+    let latitude_deg = 53.0 + 48.0 / 60.0 + 33.820 / 3600.0;
+    let longitude_deg = 2.0 + 7.0 / 60.0 + 46.380 / 3600.0;
+    let height_m = 73.0;
+    let ecef_m = Vector3::new(3_771_793.968, 140_253.342, 5_124_304.349);
+
+    for at in [epoch(2020), epoch(2025)] {
+        for (target, frame) in [
+            ("GCRF", EARTH_J2000),
+            ("EME2000", EARTH_J2000),
+            ("IAU_EARTH", IAU_EARTH_FRAME),
+            ("Earth", IAU_EARTH_FRAME),
+        ] {
+            let expected = almanac.rotate(EARTH_ITRF93, frame, at).unwrap().rot_mat * ecef_m;
+            let actual =
+                wgs84_to_frame_m(latitude_deg, longitude_deg, height_m, at, target, &almanac)
+                    .unwrap();
+            let error_m = (Vector3::from(actual) - expected).norm();
+            assert!(error_m < 0.001, "{target} at {at} differs by {error_m} m");
+        }
+    }
+}
+
 // This test still tests ITRF93 even though production validation works generally now
 #[test]
 #[ignore = "requires local .pca and Earth .bpc files in SOLOC_KERNEL_PATHS"]
@@ -290,6 +349,11 @@ fn earth_bpc_coverage_is_checked_for_the_observation_row_in_both_directions() {
         let outside = outside.to_time_scale(TimeScaleCode::TAI.into());
         let (centuries, nanos) = epoch_to_parts(outside);
         let at = epoch_from_parts(centuries, nanos, TimeScaleCode::TAI.into());
+        let gps = wgs84_to_frame_m(0.0, 0.0, 0.0, at, "GCRF", &almanac);
+        assert!(
+            gps.is_err(),
+            "GPS rotation succeeded outside coverage at {at}"
+        );
         for (from, to, _, _) in FRAME_PAIRS {
             let input = batch(from, &[(epoch(2020), LengthUnit::m), (at, LengthUnit::m)]);
             let error = transform_batch(&input, id(to), &almanac, LengthUnit::m, None)
