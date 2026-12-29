@@ -70,8 +70,9 @@ To run the server, see [`crates/soloc-server`](crates/soloc-server/).
 
 ## Roadmap
 
-soloc starts with a single first-party schema ("Entity") to showcase the pattern; the plan is to grow the
-schema library, the tooling, and the integrations around it.
+soloc hosts multiple Arrow schemas as named tables in one ledger (shipping first-party `entity`,
+`pose`, and `temperature` schemas); the plan is to grow the schema library, the tooling, and the
+integrations around it.
 
 - [x] Core `spacetimestamp` schema, identity, and derived topology
 - [x] Append-only ledger with Arrow-IPC persistence and object-store backends (S3 / GCS / Azure)

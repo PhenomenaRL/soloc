@@ -82,7 +82,8 @@ let orbits = celestial_orbits(&almanac, &[(earth, None), (moon, None)], epoch, 3
 
 - [x] **Core capabilities** — append, spatiotemporal & current-state queries, IPC persistence
   (local + object-store), topology/name federation
-- [ ] **Performance benchmarks** — a `criterion` suite to pin down append, query, and seal costs
+- [x] **Performance benchmarks** — a `criterion` suite (`benches/ledger_bench.rs`) pinning down
+  append, query, `current_state`, cross-table resolve, and IPC costs
 - [x] **Bounded memory** — segmented storage and a rolling-window memory limit
 - [ ] **Storage-organization optimizations** — spilling evicted segments to disk or object storage
   and rehydrating them on historical queries, and streaming loads larger than memory

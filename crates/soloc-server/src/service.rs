@@ -1618,6 +1618,8 @@ mod tests {
         );
         assert!(listed.contains(&"export_names".to_string()), "{listed:?}");
         assert!(listed.contains(&"import_names".to_string()), "{listed:?}");
+        assert!(listed.contains(&"add_table".to_string()), "{listed:?}");
+        assert!(listed.contains(&"merge_ledger".to_string()), "{listed:?}");
         assert!(listed.contains(&"query_orbits".to_string()), "{listed:?}");
     }
 
