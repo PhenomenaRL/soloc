@@ -8,7 +8,7 @@
 //! Two output shapes are available, in increasing structure:
 //!
 //! - [`celestial_state`]: a raw [`CelestialState`] for one KIND_ASTRO body id, not Arrow.
-//! - [`celestial_snapshot`]: a full entity batch for a list of body ids, carrying `entity_id`,
+//! - [`celestial_snapshot`]: a full entity batch for a list of body ids, carrying `id`,
 //!   velocity, and mass, ready for [`crate::topology::TransformTree`] or a `soloc` ledger.
 //!
 //! Orbits follow the same pair: [`celestial_orbit`] returns a raw [`CelestialOrbit`] and
@@ -1210,7 +1210,7 @@ mod tests {
 
         assert_eq!(batch.num_rows(), 10, "one row per body");
 
-        assert!(batch.schema().field_with_name("entity_id").is_ok());
+        assert!(batch.schema().field_with_name("id").is_ok());
         assert!(batch.schema().field_with_name("spacetimestamp").is_ok());
         assert!(batch.schema().field_with_name("velocity").is_ok());
         assert!(batch.schema().field_with_name("mass_kg").is_ok());

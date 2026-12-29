@@ -1,4 +1,4 @@
-//! The standard entity schema. A Reference implementation of [`SpaceTimestampSchema`].
+//! The standard entity schema.
 //!
 //! An Entity is a tracked object in the solar system: a spacecraft, planet, robot,
 //! or sensor. It embeds a `spacetimestamp` for its pose and adds optional kinematic and
@@ -6,42 +6,24 @@
 //! `state_covariance`, `dimensions`).
 //!
 //! This is the first-party schema bundled with this crate, but it is not hardcoded
-//! anywhere in the ledger or server. Users can supply a different schema by implementing
-//! [`SpaceTimestampSchema`].
+//! anywhere in the ledger or server. Any schema with an `id` column and a `spacetimestamp`
+//! struct works the same way.
 //!
 //! # Semantics: Target vs. Observer
 //!
-//! * **Target** (`entity_id`): The entity whose state is being described.
+//! * **Target** (`id`): The entity whose state is being described.
 //! * **Observer** (`spacetimestamp.source_id`): The entity or system that generated
 //!   the measurement or prediction.
 
 extern crate alloc;
 
 use crate::identity::{PrescribedId, id_builder, id_field};
-use crate::schema::{SpaceTimestampBuilder, append_optional_list, sts_schema};
+use crate::schema::{SpaceTimestampBuilder, append_optional_list, sts_field};
 use crate::vocabulary::{EstimateType, LengthUnit, TimeScaleCode};
 use alloc::sync::Arc;
 use arrow::array::{FixedSizeBinaryBuilder, FixedSizeListBuilder, Float64Builder};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-
-use super::SpaceTimestampSchema;
-
-// ---------------------------------------------------------------------------
-// Schema + trait impl
-// ---------------------------------------------------------------------------
-
-/// Unit struct that implements [`SpaceTimestampSchema`] for the standard entity schema.
-pub struct EntitySchema;
-
-impl SpaceTimestampSchema for EntitySchema {
-    fn schema() -> SchemaRef {
-        entity_schema()
-    }
-    fn id_column() -> &'static str {
-        "entity_id"
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Schema factory
@@ -60,17 +42,11 @@ impl SpaceTimestampSchema for EntitySchema {
 /// (ie. use x/2, y/2, z/2 in each direction from the center).
 /// Will likely need to update/enforce this.
 pub fn entity_schema() -> SchemaRef {
-    let sts = sts_schema();
-
     Arc::new(Schema::new(vec![
         // Prescribed entity identity: minted.
-        id_field("entity_id"),
+        id_field("id"),
         // Embed the sts_schema fields as a single Struct column
-        Field::new(
-            "spacetimestamp",
-            DataType::Struct(sts.fields().clone()),
-            false,
-        ),
+        sts_field(),
         // Linear velocity in m/s [vx, vy, vz]
         Field::new(
             "velocity",
@@ -230,6 +206,7 @@ impl EntityBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::sts_schema;
     use crate::validation::validate_spacetimestamp_batch;
     use arrow::array::{Array, FixedSizeListArray, Float64Array, StructArray};
 
@@ -248,11 +225,11 @@ mod tests {
         let schema = entity_schema();
         assert_eq!(schema.fields().len(), 8);
 
-        let entity_id = schema.field_with_name("entity_id").unwrap();
+        let id = schema.field_with_name("id").unwrap();
         assert_eq!(
-            entity_id,
-            &crate::identity::id_field("entity_id"),
-            "entity_id must be built by id_field"
+            id,
+            &crate::identity::id_field("id"),
+            "id must be built by id_field"
         );
 
         let sts = schema.field_with_name("spacetimestamp").unwrap();
@@ -270,13 +247,6 @@ mod tests {
             }
             _ => panic!("dimensions should be FixedSizeList(3, Float64)"),
         }
-    }
-
-    #[test]
-    fn test_entity_schema_impl() {
-        let schema = EntitySchema::schema();
-        assert_eq!(EntitySchema::id_column(), "entity_id");
-        assert!(schema.field_with_name("spacetimestamp").is_ok());
     }
 
     #[test]

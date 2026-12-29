@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anise::almanac::metaload::MetaAlmanac;
 use anise::almanac::Almanac;
+use arrow::datatypes::SchemaRef;
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 use tonic::transport::Server;
@@ -11,7 +12,7 @@ mod service;
 mod state;
 
 use service::SolocFlightService;
-use state::ServerState;
+use state::{LedgerStore, ServerState};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -63,48 +64,69 @@ fn default_bind() -> String {
 /// When omitted the server runs entirely in memory and all data is lost on shutdown.
 ///
 /// `ledger_url` takes priority over `ledger_path` when both are set.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct StorageConfig {
-    /// Object-store URL for the ledger, e.g.:
-    ///   `s3://my-bucket/soloc/ledger.arrows`
-    ///   `gs://my-bucket/soloc/ledger.arrows`
-    ///   `az://my-container/soloc/ledger.arrows`
-    ///   `file:///var/data/ledger.arrows`
-    /// Loaded on startup; saved on clean shutdown or `save_ledger` action.
+    /// Object-store prefix the ledger's files go under, e.g.:
+    ///   `s3://my-bucket/soloc/ledger`
+    ///   `gs://my-bucket/soloc/ledger`
+    ///   `az://my-container/soloc/ledger`
+    ///   `file:///var/data/ledger`
+    /// Resolved at startup (a bad URL stops it); loaded on startup, saved on clean shutdown.
     /// Credentials are resolved from the standard environment-variable chain.
     ledger_url: Option<String>,
-    /// Local filesystem path for the ledger (`*.arrows`).
-    /// Used when `ledger_url` is not set.
+    /// Local directory for the ledger's files. Used when `ledger_url` is not set.
     ledger_path: Option<String>,
-    /// Path to a zero-row Arrow IPC file that defines the schema for a fresh ledger.
-    /// Ignored when an existing ledger is loaded (schema comes from the IPC file).
-    /// When absent and no existing ledger is found, defaults to the standard entity schema.
-    schema_path: Option<String>,
-    /// Name of the entity-identity column. Default: `"entity_id"`.
-    #[serde(default = "default_id_column")]
-    id_column: String,
+    /// Tables a fresh ledger starts with (`[[storage.tables]]`). Applied only when no saved
+    /// ledger exists; after that the saved ledger defines its tables, and more are added with
+    /// the `add_table` action. Absent: the ledger starts with no tables.
+    #[serde(default)]
+    tables: Vec<TableConfig>,
     /// Cap on the ledger's resident memory, e.g. `"5GB"`, `"512MiB"` or `"1000000"` (bytes).
     /// When over it, the oldest rows are evicted for good, except each entity's latest row.
-    /// Needs a non-empty `id_column`. Absent: every row is kept.
+    /// Absent: every row is kept.
     memory_limit: Option<String>,
 }
 
-// Written out rather than derived: a derived Default would leave `id_column` empty whenever
-// there is no `[storage]` table, since `default_id_column` only applies when one is parsed.
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            ledger_url: None,
-            ledger_path: None,
-            schema_path: None,
-            id_column: default_id_column(),
-            memory_limit: None,
-        }
+/// One `[[storage.tables]]` entry: a name and exactly one of `schema` or `builtin`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableConfig {
+    name: String,
+    /// Path to a zero-row Arrow IPC file holding the schema (e.g. a saved table file).
+    schema: Option<String>,
+    /// A first-party schema: `entity`, `pose` or `temperature`.
+    builtin: Option<String>,
+}
+
+impl TableConfig {
+    /// The table's name and schema, read from its file or looked up among the built-ins.
+    fn resolve(&self) -> Result<(String, SchemaRef), String> {
+        let schema = match (&self.schema, &self.builtin) {
+            (Some(path), None) => spacetimestamp::ipc::read_file_schema(Path::new(path))?,
+            (None, Some(name)) => builtin_schema(name)?,
+            _ => {
+                return Err(format!(
+                    "table '{}': give exactly one of `schema` or `builtin`",
+                    self.name
+                ));
+            }
+        };
+        Ok((self.name.clone(), schema))
     }
 }
 
-fn default_id_column() -> String {
-    "entity_id".to_string()
+/// The first-party schema called `name`.
+fn builtin_schema(name: &str) -> Result<SchemaRef, String> {
+    use soloc_ledger::schemas::{entity, pose, temperature};
+    match name {
+        "entity" => Ok(entity::entity_schema()),
+        "pose" => Ok(pose::pose_schema()),
+        "temperature" => Ok(temperature::temperature_schema()),
+        other => Err(format!(
+            "unknown builtin schema '{other}'; builtins: entity, pose, temperature"
+        )),
+    }
 }
 
 /// The units [`parse_byte_size`] accepts, matched case-insensitively.
@@ -159,26 +181,21 @@ struct EphemerisConfig {
     kernels: Vec<String>,
 }
 
-/// Loads config from (in order): `$SOLOC_CONFIG`, `./config.toml`, or returns defaults.
-fn load_config() -> Config {
+/// Loads config from `$SOLOC_CONFIG` or `./config.toml`, or returns defaults when there is no
+/// file. A file that exists but cannot be read or parsed is an error.
+fn load_config() -> Result<Config, String> {
     let path = std::env::var("SOLOC_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("config.toml"));
 
-    if path.exists() {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(cfg) => {
-                    eprintln!("soloc-server: loaded config from {:?}", path);
-                    return cfg;
-                }
-                Err(e) => eprintln!("soloc-server: WARNING — failed to parse {:?}: {e}", path),
-            },
-            Err(e) => eprintln!("soloc-server: WARNING — failed to read {:?}: {e}", path),
-        }
+    if !path.exists() {
+        return Ok(Config::default());
     }
-
-    Config::default()
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path:?}: {e}"))?;
+    let cfg = toml::from_str(&text).map_err(|e| format!("failed to parse {path:?}: {e}"))?;
+    eprintln!("soloc-server: loaded config from {:?}", path);
+    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,15 +257,20 @@ fn load_almanac(cfg: &EphemerisConfig) -> Almanac {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = load_config();
+    let cfg = load_config()?;
 
     let addr = cfg.server.bind.parse()?;
     let almanac = load_almanac(&cfg.ephemeris);
 
     let ledger_path = cfg.storage.ledger_path.map(PathBuf::from);
-    let ledger_url = cfg.storage.ledger_url;
-    let schema_path = cfg.storage.schema_path.map(PathBuf::from);
-    let id_column = cfg.storage.id_column;
+    let ledger_store = (cfg.storage.ledger_url.as_deref())
+        .map(LedgerStore::parse)
+        .transpose()
+        .map_err(|e| format!("storage.ledger_url: {e}"))?;
+    let seed_tables = (cfg.storage.tables.iter())
+        .map(TableConfig::resolve)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("storage.tables: {e}"))?;
     let memory_limit = cfg
         .storage
         .memory_limit
@@ -261,12 +283,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ServerState::new(
             almanac,
             ledger_path,
-            ledger_url,
-            schema_path,
-            id_column,
+            ledger_store,
+            &seed_tables,
             memory_limit,
         )
-        .await,
+        .await?,
     );
     let service = SolocFlightService::new(state.clone());
 
@@ -294,15 +315,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    /// With no config file, or one with no `[storage]` table, the ledger must still be keyed
-    /// by `entity_id`; an empty id column collapses `current_state` and entity frames.
-    #[test]
-    fn test_id_column_defaults_without_a_storage_table() {
-        assert_eq!(Config::default().storage.id_column, "entity_id");
-        let parsed: Config = toml::from_str("[server]\nbind = \"127.0.0.1:1\"").unwrap();
-        assert_eq!(parsed.storage.id_column, "entity_id");
-    }
-
     /// The message size defaults the same way whether `[server]` is absent or present
     /// without the key, and a configured value is read.
     #[test]
@@ -315,10 +327,51 @@ mod tests {
         assert_eq!(parsed.server.max_message_size, 1024);
     }
 
+    /// A removed or misspelt `[storage]` key is an error naming it, not silently ignored.
+    #[test]
+    fn test_storage_rejects_unknown_keys() {
+        let err = toml::from_str::<Config>("[storage]\nid_column = \"entity_id\"")
+            .err()
+            .expect("an unknown [storage] key must not parse");
+        assert!(err.to_string().contains("id_column"), "{err}");
+    }
+
+    /// `[[storage.tables]]` entries resolve from a built-in or a schema file, and need
+    /// exactly one of the two.
+    #[test]
+    fn test_storage_tables_resolve() {
+        let schema_file = std::env::temp_dir().join("soloc_server_config_schema.arrow");
+        let temperatures = soloc_ledger::schemas::temperature::temperature_schema();
+        spacetimestamp::ipc::write_file(&schema_file, &[], &temperatures).unwrap();
+
+        let toml = format!(
+            "[[storage.tables]]\nname = \"entities\"\nbuiltin = \"entity\"\n\
+             [[storage.tables]]\nname = \"temperatures\"\nschema = \"{}\"\n",
+            schema_file.display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let tables: Vec<(String, SchemaRef)> = (cfg.storage.tables.iter())
+            .map(|t| t.resolve().unwrap())
+            .collect();
+        assert_eq!(tables[0].0, "entities");
+        assert_eq!(tables[0].1, soloc_ledger::schemas::entity::entity_schema());
+        assert_eq!(tables[1].1, temperatures);
+        std::fs::remove_file(&schema_file).ok();
+
+        for bad in [
+            "[[storage.tables]]\nname = \"x\"\n",
+            "[[storage.tables]]\nname = \"x\"\nbuiltin = \"entity\"\nschema = \"s.arrow\"\n",
+            "[[storage.tables]]\nname = \"x\"\nbuiltin = \"robot\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.storage.tables[0].resolve().is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn test_memory_limit_is_absent_by_default() {
         assert_eq!(Config::default().storage.memory_limit, None);
-        let parsed: Config = toml::from_str("[storage]\nid_column = \"entity_id\"").unwrap();
+        let parsed: Config = toml::from_str("[storage]\nledger_path = \"l.arrows\"").unwrap();
         assert_eq!(parsed.storage.memory_limit, None);
         let parsed: Config = toml::from_str("[storage]\nmemory_limit = \"5GB\"").unwrap();
         assert_eq!(parsed.storage.memory_limit.as_deref(), Some("5GB"));

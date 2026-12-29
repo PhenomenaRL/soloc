@@ -7,7 +7,7 @@ current_state and ingest timings, bytes per sample). Prints a metrics table and 
 Loads FILE into the server, and at the end appends one capture again to time ingest, so the
 server's ledger is left with that duplicate; the other tools reload FILE themselves.
 
-    python -m tools.bearing_eval out/sim_study_0.arrow
+    python -m tools.bearing_eval out/sim_study_0
 """
 
 import argparse
@@ -26,7 +26,8 @@ from sim import scenario as sc
 from sim.geo import EARTH
 from sim.models import bearing as br
 from sim.models import factory as fm
-from soloc_client import CENTURY_NS, SolocClient, epoch_tai_s, positions, sts_field, tai_ns_from_utc
+from soloc_client import (CENTURY_NS, ENTITIES, SolocClient, epoch_tai_s, positions, saved_table,
+                          sts_field, tai_ns_from_utc)
 from tools.merge_sim import of, read
 from tools.plot_sim import INK_MUTED, SERIES, style
 
@@ -91,9 +92,9 @@ def main():
     metrics: list[tuple[str, str]] = []
 
     # -- rows, straight from the file ------------------------------------------------------------
-    table = read(path)
+    table = saved_table(path)
     rows = table.filter(of(table, set(shafts)))
-    ids = rows.column("entity_id").combine_chunks().storage.to_pylist()
+    ids = rows.column("id").combine_chunks().storage.to_pylist()
     t_ns = epochs_ns(rows)
     pos, acc = positions(rows), vectors(rows, "acceleration")
     truth = read(truth_path)
@@ -125,7 +126,7 @@ def main():
     start = fm.CAPTURES_S[2]
     t0_tai = tai_ns_from_utc(sc.T0)
     t = time.monotonic()
-    window = client._get({"query_type": "filter", "time_range_tai_s": [
+    window = client._get({"query_type": "filter", "table": ENTITIES, "time_range_tai_s": [
         epoch_tai_s(t0_tai + start * 10**9), epoch_tai_s(t0_tai + (start + sc.CAPTURE_S) * 10**9 - 1)]})
     q_s = time.monotonic() - t
     got = window.filter(of(window, set(shafts))).num_rows
@@ -191,7 +192,7 @@ def main():
     cage_ids = {b["cage"].id: (l, kc) for l in lines for kc, b in enumerate(l["bearings"])}
     cages = table.filter(of(table, set(cage_ids)))
     w = vectors(cages, "angular_velocity")[:, 0]
-    cid = cages.column("entity_id").combine_chunks().storage.to_pylist()
+    cid = cages.column("id").combine_chunks().storage.to_pylist()
     tc = epochs_ns(cages) / 1e9
     turning = fm.omega(tc) > 0.99 * fm.OMEGA
     for cage, (l, kc) in cage_ids.items():

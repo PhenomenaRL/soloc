@@ -1,5 +1,6 @@
 pub mod ephemeris;
 pub mod ledger;
+mod table;
 
 pub use spacetimestamp;
 

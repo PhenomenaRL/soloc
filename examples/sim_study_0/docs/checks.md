@@ -2,11 +2,11 @@
 
 ## check_sim.py
 
-`python check_sim.py out/sim_study_0.arrow` loads the file into the server (replacing its
+`python check_sim.py out/sim_study_0` loads the saved ledger into the server (replacing its
 ledger), prints one PASS/FAIL line per check and exits non-zero on any FAIL. It checks only the
-fleets present in the file.
+fleets present in the ledger.
 
-The checks need the full 5-day history. If the loaded ledger starts after t0, because the file
+The checks need the full 5-day history. If the loaded ledger starts after t0, because it
 was recorded under a small `memory_limit` or the server's limit evicted part of it on load,
 `check_sim` prints one FAIL naming where the history starts and stops. See
 [memory_limit.md](memory_limit.md).
@@ -14,7 +14,7 @@ was recorded under a small `memory_limit` or the server's limit evicted part of 
 | Check | What it confirms |
 |---|---|
 | roster | `current_state` holds every facility, spacecraft, probe, robot, crawler, aircraft, ship, regatta, wildfire and arm-cell entity, every fire vertex and trench that was born, and every body, and nothing else; the regatta marks are absent, since they were lifted hours before the window ends |
-| names | the `.names.arrow` sibling reloaded a name for every sim entity |
+| names | the ledger's `names.arrow` reloaded a name for every sim entity |
 | units / timescale | only `km`/`m` stored, every row normalised to TAI |
 | schedule | each entity's stored epochs are exactly its model's schedule (fire vertices and trenches, whose schedules the run decides, are checked with the wildfire instead) |
 | zero-order hold | every row framed on a spacecraft shares its epoch with a row of that spacecraft |
@@ -83,4 +83,6 @@ so restart `serve.sh` first.
 | (a) epoch base | the JSON `epoch_tai_s` counts from J1900 |
 | (b) Mars | body 499 resolves (it comes from `mar099s.bsp`; `de440s` lacks it) |
 | (c) quaternion | `[w,x,y,z]` rotates child-frame vectors into the parent frame |
-| round trip | `save_ledger` → `load_ledger` keeps every row and writes the `.names.arrow` sibling |
+| round trip | `save_ledger` → `load_ledger` keeps every row and writes `names.arrow` |
+| tables | adding the `entities` table again changes nothing, and `read_all_tables` returns it with every row |
+| merge | `merge_ledger_dir` appends every row of the saved ledger |

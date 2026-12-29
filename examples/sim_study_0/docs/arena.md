@@ -15,7 +15,7 @@ python run_sim.py --wildfire-policy tests.policies:idle_crews     # never sends 
 (`sim.strategies.regatta:tactician`). Boats do not interact, so the other nine finish exactly
 as before. `--wildfire-policy` replaces the incident commander
 (`sim.strategies.wildfire:commander`). The run prints a result line per arena, and
-`python -m tools.snapshot_sim FILE --scenario regatta|wildfire --every 5m` shows it.
+`python -m tools.snapshot_sim LEDGER --scenario regatta|wildfire --every 5m` shows it.
 
 Each observation carries `memory`, a dict that persists across decisions. In the regatta there
 is one per boat; in the wildfire there is one for the commander.

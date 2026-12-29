@@ -1,11 +1,11 @@
 """Prints a saved sim ledger as a readable table, decoded: ids as names, vocabulary codes as
 tokens, epochs as UTC. Reads the file directly; no server needed.
 
-    python -m tools.view_sim out/sim_study_0.arrow                # first 20 rows
-    python -m tools.view_sim out/sim_study_0.arrow --entity AND-R03 --limit 10
-    python -m tools.view_sim out/sim_study_0.arrow --entity shackleton --tail --limit 5
-    python -m tools.view_sim out/sim_study_0.arrow --summary      # one line per entity
-    python -m tools.view_sim out/sim_study_0.arrow --schema
+    python -m tools.view_sim out/sim_study_0                # first 20 rows
+    python -m tools.view_sim out/sim_study_0 --entity AND-R03 --limit 10
+    python -m tools.view_sim out/sim_study_0 --entity shackleton --tail --limit 5
+    python -m tools.view_sim out/sim_study_0 --summary      # one line per entity
+    python -m tools.view_sim out/sim_study_0 --schema
 """
 
 import argparse
@@ -17,7 +17,7 @@ import pyarrow.compute as pc
 
 from sim.geo import EARTH, MARS, MOON, SUN
 from soloc_client import (CENTURY_NS, J2000, KIND_ABSTRACT, KIND_ASTRO, TAI_MINUS_UTC_S, id_bytes,
-                          mint, sts_field, vocabulary)
+                          mint, saved_table, sts_field, vocabulary)
 
 # Astro ids embed their (ephemeris_id, orientation_id) pair rather than hashing a name, so they
 # decode without the registry. Bodies read as bare names as entities and IAU_* names as frames.
@@ -61,8 +61,8 @@ def vector(v) -> str | None:
 
 
 def load(path: Path) -> tuple[pa.Table, dict[bytes, str]]:
-    table = pa.ipc.open_file(path).read_all()
-    names_path = path.with_name(path.name + ".names.arrow")
+    table = saved_table(path)
+    names_path = path / "names.arrow"
     names = dict(KNOWN_NAMES)
     if names_path.exists():
         reg = pa.ipc.open_file(names_path).read_all()
@@ -82,7 +82,7 @@ def decode(table: pa.Table, names: dict[bytes, str]) -> list[dict]:
     rest = {c: table.column(c).to_pylist() for c in
             ("velocity", "angular_velocity", "acceleration", "mass_kg", "dimensions")}
     rows = []
-    for i, eid in enumerate(id_bytes(table.column("entity_id"))):
+    for i, eid in enumerate(id_bytes(table.column("id"))):
         rows.append({
             "entity": label(eid, names),
             "frame": label(frames[i], names, as_frame=True),
@@ -115,7 +115,7 @@ def print_grid(rows: list[dict], columns: list[str]):
 def select(table: pa.Table, names: dict[bytes, str], patterns: list[str]) -> pa.Table:
     """Rows whose entity label contains any pattern, case-insensitively."""
     # Compute kernels don't take the arrow.uuid extension type; its binary storage they do.
-    storage = table.column("entity_id").combine_chunks().storage
+    storage = table.column("id").combine_chunks().storage
     wanted = [b for b in pc.unique(storage).to_pylist()
               if any(p.lower() in label(b, names).lower() for p in patterns)]
     if not wanted:
@@ -124,7 +124,7 @@ def select(table: pa.Table, names: dict[bytes, str], patterns: list[str]) -> pa.
 
 
 def summary(table: pa.Table, names: dict[bytes, str]):
-    ids = id_bytes(table.column("entity_id"))
+    ids = id_bytes(table.column("id"))
     frames = id_bytes(sts_field(table, "frame_id"))
     t = (sts_field(table, "duration_centuries").to_numpy().astype("int64") * CENTURY_NS
          + sts_field(table, "duration_ns").to_numpy().astype("int64"))

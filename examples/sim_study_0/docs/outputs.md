@@ -2,7 +2,7 @@
 
 ## Plots
 
-`python -m tools.plot_sim out/sim_study_0.arrow` (~100 s) writes to `out/plots/`:
+`python -m tools.plot_sim out/sim_study_0` (~100 s) writes to `out/plots/`:
 
 | File | Shows |
 |---|---|
@@ -26,7 +26,7 @@
 | `arm_tcp.png` | the tip's path in the cell from above and from the east, composed from the stored link rows, with soloc's answer every 3 s (L6 rows exchanged through 7 frames, then into the cell) and the grasps and releases coloured by box |
 | `arm_boxes.png` | per box, its parent frame over the episode (PALLET-A, the gripper, PALLET-B), and its height in the cell through both reparents, with soloc's answer at four rows per box |
 
-`python -m tools.bearing_eval out/sim_study_0.arrow` (~1 min) prints the bearing evaluation
+`python -m tools.bearing_eval out/sim_study_0` (~1 min) prints the bearing evaluation
 ([bearing_dynamics.md](bearing_dynamics.md)) and writes three more:
 
 | File | Shows |
@@ -37,7 +37,7 @@
 
 ## 3D viewer
 
-`python -m tools.export_viewer out/sim_study_0.arrow` turns a saved ledger into one standalone
+`python -m tools.export_viewer out/sim_study_0` turns a saved ledger into one standalone
 HTML file, `out/sim_study_0_3d.html` (~72 MB). The tracks, the body ephemerides, the Earth
 coastlines and three.js are inlined into `tools/viewer_template.html`, so the page opens offline by double-click
 in any WebGL browser. Building it needs a running server.
@@ -149,11 +149,11 @@ to `out/snapshots/`. Each PNG has three panels:
   stored rows through the referee
 
 ```bash
-python -m tools.snapshot_sim out/sim_study_0.arrow --scenario regatta --at 2026-09-05T17:20:00
-python -m tools.snapshot_sim out/sim_study_0.arrow --scenario regatta --every 10m   # 13:00–18:00 ADT
-python -m tools.snapshot_sim out/sim_study_0.arrow --scenario wildfire --every 2h   # ignition to contained
-python -m tools.snapshot_sim out/sim_study_0.arrow --scenario factory --at 2026-09-02T06:00:16.350
-python -m tools.snapshot_sim out/sim_study_0.arrow --scenario arm --at 2026-09-03T06:00:07
+python -m tools.snapshot_sim out/sim_study_0 --scenario regatta --at 2026-09-05T17:20:00
+python -m tools.snapshot_sim out/sim_study_0 --scenario regatta --every 10m   # 13:00–18:00 ADT
+python -m tools.snapshot_sim out/sim_study_0 --scenario wildfire --every 2h   # ignition to contained
+python -m tools.snapshot_sim out/sim_study_0 --scenario factory --at 2026-09-02T06:00:16.350
+python -m tools.snapshot_sim out/sim_study_0 --scenario arm --at 2026-09-03T06:00:07
 ```
 
 For the arm, the panels are:
@@ -179,16 +179,16 @@ For the wildfire, the panels are:
 
 ## Rows: tools/view_sim.py
 
-`tools.view_sim` prints a saved ledger as a table straight from the file (no server). Ids show as
+`tools.view_sim` prints a saved ledger's `entities` table straight from disk (no server). Ids show as
 names, vocabulary codes as tokens and epochs as UTC; columns that are empty in every shown row
 are left out.
 
 ```bash
-python -m tools.view_sim out/sim_study_0.arrow                    # first 20 rows
-python -m tools.view_sim out/sim_study_0.arrow --entity AND-R03 --limit 10
-python -m tools.view_sim out/sim_study_0.arrow --entity shackleton --tail --limit 5
-python -m tools.view_sim out/sim_study_0.arrow --summary          # one line per entity: rows, time span, frames
-python -m tools.view_sim out/sim_study_0.arrow --schema
+python -m tools.view_sim out/sim_study_0                    # first 20 rows
+python -m tools.view_sim out/sim_study_0 --entity AND-R03 --limit 10
+python -m tools.view_sim out/sim_study_0 --entity shackleton --tail --limit 5
+python -m tools.view_sim out/sim_study_0 --summary          # one line per entity: rows, time span, frames
+python -m tools.view_sim out/sim_study_0 --schema
 ```
 
 `--entity` matches any part of a name, case-insensitively, and can be repeated.
@@ -199,25 +199,26 @@ python -m tools.view_sim out/sim_study_0.arrow --schema
 as roots, each entity with its row count and cadence), then every parent change over the run.
 
 ```bash
-python -m tools.topo_sim out/sim_study_0.arrow                    # tree at the last epoch + events
-python -m tools.topo_sim out/sim_study_0.arrow --at 2026-09-02T12:00:00   # tree at a UTC instant
-python -m tools.topo_sim out/sim_study_0.arrow --server grpc://localhost:50051
+python -m tools.topo_sim out/sim_study_0                    # tree at the last epoch + events
+python -m tools.topo_sim out/sim_study_0 --at 2026-09-02T12:00:00   # tree at a UTC instant
+python -m tools.topo_sim out/sim_study_0 --server grpc://localhost:50051
 ```
 
 It derives topology from the rows as the ledger does: an entity's parent is the `frame_id` of
-its latest row at or before t. `--server` also loads the file into a running server and checks
+its latest row at or before t. `--server` also loads the ledger into a running server and checks
 that its `export_topology` log matches the row-derived events exactly.
 
 ## Reload from Rust
 
-The file is a plain soloc ledger. The server's `load_ledger` action, which `check_sim.py` uses,
-is exactly this call:
+`out/sim_study_0/` is a plain soloc ledger (its files are listed in the
+[client reference](client_reference.md#a-saved-ledger)). The server's `load_ledger` action, which
+`check_sim.py` uses, makes this call:
 
 ```rust
 use std::path::Path;
 use soloc_ledger::ledger::Ledger;
 
-let ledger = Ledger::load_ipc(Path::new("examples/sim_study_0/out/sim_study_0.arrow"), "entity_id")?;
+let ledger = Ledger::load_ipc(Path::new("examples/sim_study_0/out/sim_study_0"))?;
 ```
 
-`load_ipc` also picks up the `.names.arrow` sibling next to the file, if present.
+`load_ipc` also loads the directory's `names.arrow`, if present.

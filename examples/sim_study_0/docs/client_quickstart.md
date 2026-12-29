@@ -17,14 +17,16 @@ From `examples/sim_study_0/`:
 ./serve.sh          # builds and runs soloc-server on 0.0.0.0:50051, empty in-memory ledger, 2 GB limit
 ```
 
-`serve.sh` is equivalent to this, which runs from anywhere in the repo with your own kernels:
+`serve.sh` is equivalent to this, run from the repo root with your own kernels:
 
 ```bash
+SOLOC_CONFIG=examples/sim_study_0/config.toml \
 SOLOC_KERNEL_PATHS=/path/de440s.bsp:/path/mar099s.bsp:/path/pck11.pca \
   cargo run --release -p soloc-server
 ```
 
-For a bind address, a persistent ledger file or an object store, see the
+The config creates the `entities` table, which the client needs to connect. For a bind address, a
+persistent ledger directory or an object store, see the
 [server README](../../../crates/soloc-server/README.md).
 
 ## 2. Install
@@ -81,13 +83,14 @@ print(positions(now)[0])                                   # [40. 0. 0.]        
 print(positions(client.exchange(now, "IAU_EARTH"))[0])     # [6378.177 0. 0.]       km
 print(positions(client.exchange(now, "GCRF", units="m"))[0])
 
-# Keep it. The server resolves the path from its own working directory, so send it absolute.
-print(client.action("save_ledger", {"path": str(Path("quickstart.arrow").resolve())}))
+# Keep it, as a directory. The server resolves the path from its own working directory, so send
+# it absolute.
+print(client.action("save_ledger", {"path": str(Path("quickstart").resolve())}))
 ```
 
 ## The model in brief
 
-- **A row is one measurement:** `entity_id`, `frame_id`, `position` (in `units`),
+- **A row is one measurement:** `id`, `frame_id`, `position` (in `units`),
   `quaternion` `[w, x, y, z]` rotating the entity's frame into its parent, and an epoch.
 - **Frames:** `frame_id` is an astronomical frame (`astronomical(ephemeris_id,
   orientation_id)`, e.g. `(399, 399)` IAU_EARTH, `(399, 1)` GCRF, `(0, 1)` ICRF) or another

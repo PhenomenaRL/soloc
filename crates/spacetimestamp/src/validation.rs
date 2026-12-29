@@ -1,4 +1,4 @@
-use crate::identity::FRAME_ID_COLUMN;
+use crate::identity::{FRAME_ID_COLUMN, ID_COLUMN, id_type};
 use crate::schema::{
     ESTIMATE_TYPE_COLUMN, STS_COLUMN, StsColumns, TIMESCALE_ID_COLUMN, UNITS_POS_COLUMN, sts_schema,
 };
@@ -7,6 +7,29 @@ use arrow::array::{Array, UInt8Array};
 use arrow::compute::kernels::aggregate::{max, min};
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
+
+/// How an id column's Arrow type is described in a schema-validation error.
+///
+/// The type itself always comes from [`id_type`], so this string cannot drift into being the
+/// check.
+const ID_TYPE_DESC: &str = "FixedSizeBinary(16)";
+
+/// Validates that `schema` has a non-nullable [`ID_COLUMN`] of [`id_type`].
+pub fn validate_id_schema(schema: &SchemaRef) -> Result<(), String> {
+    let field = schema
+        .field_with_name(ID_COLUMN)
+        .map_err(|_| format!("'{ID_COLUMN}' column not found in schema"))?;
+    if *field.data_type() != id_type() {
+        return Err(format!(
+            "'{ID_COLUMN}' has wrong Arrow type — expected {ID_TYPE_DESC}, got {:?}",
+            field.data_type()
+        ));
+    }
+    if field.is_nullable() {
+        return Err(format!("'{ID_COLUMN}' must be non-nullable"));
+    }
+    Ok(())
+}
 
 /// Validates that `schema` embeds a [`STS_COLUMN`] struct carrying every [`sts_schema`] field
 /// with the right Arrow type.
@@ -107,7 +130,7 @@ pub fn validate_spacetimestamp_batch(batch: &RecordBatch) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::identity::PrescribedId;
-    use crate::schema::{SpaceTimestampBuilder, sts_schema};
+    use crate::schema::{SpaceTimestampBuilder, sts_field};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
@@ -145,12 +168,25 @@ mod tests {
 
     fn make_nested_batch(frame: PrescribedId, timescale: TimeScaleCode) -> RecordBatch {
         let struct_array = one_row(frame, timescale).finish_as_struct();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            STS_COLUMN,
-            DataType::Struct(sts_schema().fields().clone()),
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
         RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).unwrap()
+    }
+
+    #[test]
+    fn test_validate_id_schema() {
+        let schema = |field: Field| Arc::new(Schema::new(vec![field]));
+
+        assert!(validate_id_schema(&schema(crate::identity::id_field("id"))).is_ok());
+
+        let err = validate_id_schema(&schema(crate::identity::id_field("entity_id"))).unwrap_err();
+        assert!(err.contains("'id' column not found"), "{err}");
+
+        let err = validate_id_schema(&schema(Field::new("id", DataType::Utf8, false))).unwrap_err();
+        assert!(err.contains("wrong Arrow type"), "{err}");
+
+        let nullable = crate::identity::id_field("id").with_nullable(true);
+        let err = validate_id_schema(&schema(nullable)).unwrap_err();
+        assert!(err.contains("non-nullable"), "{err}");
     }
 
     #[test]

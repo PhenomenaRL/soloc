@@ -977,7 +977,7 @@ def main():
     path = Path(args.path).resolve()
     print(client.action("load_ledger", {"path": str(path)}))
     rows = client.query_all()
-    ids = np.array(id_bytes(rows.column("entity_id")), dtype=object)
+    ids = np.array(id_bytes(rows.column("id")), dtype=object)
     frames = np.array(id_bytes(sts_field(rows, "frame_id")), dtype=object)
     t_s = (epochs_ns(rows) - tai_ns_from_utc(sc.T0)) / 1e9
     present = set(ids)

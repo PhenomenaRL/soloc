@@ -569,21 +569,16 @@ pub fn normalize_batch_to_tai(batch: &RecordBatch) -> Result<RecordBatch, String
 mod tests {
     use super::*;
     use anise::math::cartesian::CartesianState;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{Field, Schema};
     use nalgebra::Translation3;
 
-    use crate::schema::{SpaceTimestampBuilder, sts_schema};
+    use crate::schema::{SpaceTimestampBuilder, sts_field};
     use crate::vocabulary::EstimateType;
 
     /// Build a one-column RecordBatch wrapping a SpaceTimestamp StructArray.
     fn make_sts_batch(builder: &mut SpaceTimestampBuilder) -> RecordBatch {
         let struct_array = builder.finish_as_struct();
-        let sts_ref = sts_schema();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "spacetimestamp",
-            DataType::Struct(sts_ref.fields().clone()),
-            false,
-        )]));
+        let schema = Arc::new(Schema::new(vec![sts_field()]));
         RecordBatch::try_new(schema, vec![Arc::new(struct_array)]).unwrap()
     }
 

@@ -5,11 +5,11 @@ Each entity is drawn at its latest row at or before the instant; boats trail the
 crews their last 30. The fire's perimeter is rebuilt from its vertex rows (`FireReplay`) and
 drawn over the fuel map from `out/fuel.arrow`.
 
-    python -m tools.snapshot_sim out/sim_study_0.arrow --scenario regatta --at 2026-09-05T17:20:00
-    python -m tools.snapshot_sim out/sim_study_0.arrow --scenario regatta --every 10m
-    python -m tools.snapshot_sim out/sim_study_0.arrow --scenario wildfire --every 2h
-    python -m tools.snapshot_sim out/sim_study_0.arrow --scenario factory --at 2026-09-02T06:00:01.350
-    python -m tools.snapshot_sim out/sim_study_0.arrow --scenario arm --at 2026-09-03T06:00:07.500
+    python -m tools.snapshot_sim out/sim_study_0 --scenario regatta --at 2026-09-05T17:20:00
+    python -m tools.snapshot_sim out/sim_study_0 --scenario regatta --every 10m
+    python -m tools.snapshot_sim out/sim_study_0 --scenario wildfire --every 2h
+    python -m tools.snapshot_sim out/sim_study_0 --scenario factory --at 2026-09-02T06:00:01.350
+    python -m tools.snapshot_sim out/sim_study_0 --scenario arm --at 2026-09-03T06:00:07.500
 """
 
 import argparse
@@ -54,7 +54,7 @@ class Rows:
         t_ns = (sts_field(table, "duration_centuries").to_numpy().astype(np.int64) * CENTURY_NS
                 + sts_field(table, "duration_ns").to_numpy().astype(np.int64))
         self.t_s = (t_ns - t0_ns) / 1e9
-        self.names = np.array([names.get(i, i.hex()) for i in id_bytes(table.column("entity_id"))])
+        self.names = np.array([names.get(i, i.hex()) for i in id_bytes(table.column("id"))])
         self.pos3 = positions(table)
         self.pos = self.pos3[:, :2]
         q = sts_field(table, "quaternion").flatten().to_numpy().reshape(-1, 4)

@@ -92,6 +92,9 @@ pub const ASTRO_AUTHORITY: &str = "astro";
 /// Column name for the id in [`registry_schema`].
 pub(crate) const REGISTRY_ID_COLUMN: &str = "prescribed_id";
 
+/// Column name for the entity id a row describes, the same in every schema.
+pub const ID_COLUMN: &str = "id";
+
 /// Column name for the frame an [`crate::schema::SpaceTimestampBuilder`] row is expressed in.
 pub const FRAME_ID_COLUMN: &str = "frame_id";
 

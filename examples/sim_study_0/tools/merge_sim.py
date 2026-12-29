@@ -20,9 +20,9 @@ from sim.models.arm import TRUTH_SCHEMA as ARM_TRUTH_SCHEMA
 from sim.models.bearing import TRUTH_SCHEMA
 from sim.roster import GROUPS
 from sim.wind import WIND_SCHEMA
-from soloc_client import SolocClient
+from soloc_client import SolocClient, saved_table
 
-PART = "sim_study_0.arrow"
+PART = "sim_study_0"
 # Each side table, and the column no two parts may share a value of.
 SIDE_TABLES = {"wind.arrow": (WIND_SCHEMA, "venue"), "fuel.arrow": (FUEL_SCHEMA, "venue"),
                "bearing_truth.arrow": (TRUTH_SCHEMA, "line"), "arm_truth.arrow": (ARM_TRUTH_SCHEMA, "arm")}
@@ -35,7 +35,7 @@ def read(path: Path) -> pa.Table:
 
 def ids(table: pa.Table) -> pa.Array:
     # Compute kernels don't take the arrow.uuid extension type; its binary storage they do.
-    return table.column("entity_id").combine_chunks().storage
+    return table.column("id").combine_chunks().storage
 
 
 def of(table: pa.Table, wanted: set[bytes]) -> pa.Array:
@@ -67,7 +67,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("groups", nargs="*", metavar="GROUP",
                    help=f"parts to merge, from {', '.join(GROUPS)} (default: every one in out/)")
-    p.add_argument("--out", default="out/sim_study_0.arrow")
+    p.add_argument("--out", default="out/sim_study_0")
     p.add_argument("--server", default="grpc://localhost:50051")
     args = p.parse_args()
     if unknown := set(args.groups) - set(GROUPS):
@@ -84,7 +84,7 @@ def main():
     if not client.is_empty():
         sys.exit("ledger is not empty; restart serve.sh first")
 
-    parts = {g: read(root / g / PART) for g in groups}
+    parts = {g: saved_table(root / g / PART) for g in groups}
     present = {g: set(pc.unique(ids(t)).to_pylist()) for g, t in parts.items()}
     shared = {i for g in groups for i in present[g]
               if sum(i in present[h] for h in groups) > 1}
@@ -105,15 +105,14 @@ def main():
         for batch in table.to_batches():
             client.put(batch)
         sent += table.num_rows
-        print(client.action("import_names", (root / g / f"{PART}.names.arrow").read_bytes()))
+        print(client.action("import_names", (root / g / PART / "names.arrow").read_bytes()))
         print(f"{g}: {table.num_rows:,} rows, {len(present[g] - shared):,} entities of its own"
               + (f", {len(repeat)} shared kept from an earlier part" if repeat else ""))
 
     out = Path(args.out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     print(client.action("save_ledger", {"path": str(out)}))
-    reader = pa.ipc.open_file(pa.memory_map(str(out)))
-    saved = sum(reader.get_batch(i).num_rows for i in range(reader.num_record_batches))
+    saved = saved_table(out).num_rows
     if saved != sent:
         sys.exit(f"saved {saved:,} rows of the {sent:,} sent; a memory_limit evicted the rest")
     print(f"{saved:,} rows from {len(groups)} parts, {len(owned):,} entities")

@@ -13,7 +13,7 @@ unaffected. The server prints the limit at startup and the ledger's size on ever
 
 ```text
 soloc-server: memory limit 2000000000 bytes (0 batches, 0.0 MB resident)
-saved 42 batches, 574.5 MB resident to out/sim_study_0.arrow
+saved 42 batches, 574.5 MB resident to out/sim_study_0
 ```
 
 ## Past the limit
@@ -24,8 +24,8 @@ saved 42 batches, 574.5 MB resident to out/sim_study_0.arrow
 - **Each entity's latest row is always kept.** `current_state` still returns every entity, and
   exchanges through any entity's frame still resolve at the present time, even for an entity
   that last reported before the window.
-- **The limit covers everything the server holds,** including a file loaded with `load_ledger`.
-  Loading a file bigger than the limit trims it to the newest part as it loads.
+- **The limit covers everything the server holds,** including a ledger loaded with `load_ledger`.
+  Loading one bigger than the limit trims it to the newest part as it loads.
 - **The limit counts the ledger, not the process.** The server also holds the kernels (about
   135 MB idle) and decoding buffers, so set the limit well below the memory you have.
 
@@ -39,14 +39,14 @@ sed 's/"2GB"/"150MB"/' config.toml > out/config_150mb.toml
 SOLOC_CONFIG=out/config_150mb.toml ./serve.sh
 
 # terminal 2
-python run_sim.py --out out/sim_window.arrow
-python -m tools.view_sim out/sim_window.arrow --summary
+python run_sim.py --out out/sim_window
+python -m tools.view_sim out/sim_window --summary
 ```
 
 The run takes the same ~30 s but saves `14 batches, 137.9 MB resident`: about 280,000 of the
 1.17 million rows, covering roughly the last 28 hours (the summary's `first_utc` column starts
 between `09-04 19:10` and `20:00`), with all 106 entities. The server's peak memory drops from
-about 725 MB to about 345 MB. `topo_sim` on that file shows every entity as a first sighting:
+about 725 MB to about 345 MB. `topo_sim` on that ledger shows every entity as a first sighting:
 the parent changes happened before the window.
 
 ## Working with a windowed ledger
@@ -58,5 +58,5 @@ the parent changes happened before the window.
   `FAIL  ledger holds the full history from t0  (history starts at 09-04 20:00:00; …)`, and
   `plot_sim` fails on the evicted spans. `view_sim`, `topo_sim` and `export_viewer` work on a
   window.
-- **`check_sim` loads its file into the running server,** so checking even the full ledger
+- **`check_sim` loads its ledger into the running server,** so checking even the full ledger
   against a 150 MB server trims it first. Run the checks under the 2 GB default.

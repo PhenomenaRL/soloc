@@ -7,9 +7,9 @@ checks on every batch), `append_snapshot` adds the celestial bodies from the ker
 `save_ledger` is `Ledger::save_ipc`.
 
 A full run (~7.5 min) prints `1738 entities, 3,872,178 entity rows + 484 snapshot rows` and a
-result line per arena, for the factory and for the arm. It writes these files:
-- `out/sim_study_0.arrow`
-- its `out/sim_study_0.arrow.names.arrow` name registry
+result line per arena, for the factory and for the arm. It writes:
+- the ledger directory `out/sim_study_0/`, with the rows in `tables/entities.arrow` and the name
+  registry in `names.arrow`
 - the `out/wind.arrow`, `out/fuel.arrow`, `out/bearing_truth.arrow` and `out/arm_truth.arrow`
   side tables
 
@@ -110,15 +110,15 @@ The roster splits into seven groups (`GROUPS` in `sim/roster.py`) that share no 
 the body snapshots: `space` (the facilities, spacecraft, probes, robots, crawlers and cargo,
 which ride on one another), `aircraft`, `ships`, `regatta`, `wildfire`, `factory` and `arm`.
 `python run_sim.py --scenario GROUP` runs one group on a fresh server into
-`out/GROUP/sim_study_0.arrow`. Its wind and fuel tables go beside it when the group has
+`out/GROUP/sim_study_0/`. Its wind and fuel tables go beside it when the group has
 them, so every tool works on a part as it does on the full ledger, and `check_sim` runs the
 checks for the fleets the part holds.
 
 `python -m tools.merge_sim` then puts every part through an empty server, in group order, so
-`Ledger::append` validates each row again. It saves `out/sim_study_0.arrow` and concatenates
+`Ledger::append` validates each row again. It saves `out/sim_study_0/` and concatenates
 the side tables. Every part writes the hourly Sun, Earth, Moon and Mars snapshots. The merge
 keeps one copy of an entity found in several parts, and fails if the copies differ in any
-column. It also fails if the saved file holds fewer rows than it sent, which a
+column. It also fails if the saved ledger holds fewer rows than it sent, which a
 `memory_limit` eviction would cause. To change one scenario, rerun only its group and merge
 again.
 

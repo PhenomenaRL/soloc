@@ -48,7 +48,7 @@ use hifitime::{Epoch, TimeScale, Unit};
 use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector3};
 use soloc_ledger::ephemeris::celestial_snapshot;
 use soloc_ledger::ledger::Ledger;
-use soloc_ledger::schemas::entity::{EntityBuilder, EntitySchema};
+use soloc_ledger::schemas::entity::{EntityBuilder, entity_schema};
 use spacetimestamp::ephemeris::celestial_state;
 use spacetimestamp::identity::{ASTRO_AUTHORITY, id_at};
 use spacetimestamp::{
@@ -383,7 +383,8 @@ fn main() -> Result<(), String> {
         .map(|b| PrescribedId::astronomical(b.ephemeris, b.orientation))
         .collect::<Result<_, _>>()?;
 
-    let mut ledger = Ledger::for_schema::<EntitySchema>()?;
+    let mut ledger = Ledger::new();
+    ledger.add_table("entities", &entity_schema())?;
 
     // --- names ------------------------------------------------------------
     // Display only — nothing below reads them. Registered here so `save_ipc` writes a
@@ -630,7 +631,7 @@ fn main() -> Result<(), String> {
     );
     println!(
         "✓ wrote {} ({} names)",
-        soloc_ledger::ledger::names_sibling_path(&out_path).display(),
+        out_path.join(soloc_ledger::ledger::NAMES_FILE).display(),
         ledger.names().len(),
     );
 
@@ -640,7 +641,7 @@ fn main() -> Result<(), String> {
     // Reload the file and re-derive topology from rows alone. Every body and demo entity
     // contributes one event for its first parent, and the two scripted re-parents add one
     // each.
-    let reloaded = Ledger::load_ipc(&out_path, "entity_id")?;
+    let reloaded = Ledger::load_ipc(&out_path)?;
     let topo = reloaded.export_topology()?;
     let expected_events = BODIES.len() + 5 /* demo entities */ + 2 /* re-parents */;
     if topo.num_rows() != expected_events {
